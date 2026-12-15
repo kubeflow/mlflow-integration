@@ -204,6 +204,7 @@ from mlflow_kubernetes_plugins.auth.resource_names import (
     RESOURCE_NAME_PARSER_TRACE_V3_EXPERIMENT_ID_TO_NAME,
     RESOURCE_NAME_PARSER_WEBHOOK_ID_TO_REGISTERED_MODEL_NAME,
     ResourceNameResolutionError,
+    _get_experiment_id_from_artifact_request,
     _NameLookupCache,
     apply_response_cache_updates,
     resolve_experiment_ids_from_names,
@@ -1498,6 +1499,85 @@ def test_gateway_endpoint_get_allows_named_access_with_endpoint_id_selector(monk
     second_call = authorizer.is_allowed.call_args_list[1]
     assert second_call.args[1:] == (RESOURCE_GATEWAY_ENDPOINTS, "get", "team-a", None)
     assert second_call.kwargs == {"resource_name": "endpoint-alpha"}
+
+
+def _artifact_request(*, path_params=None, query_params=None, workspace="team-a"):
+    return AuthorizationRequest(
+        authorization_header=None,
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path="/api/2.0/mlflow-artifacts/artifacts",
+        method="GET",
+        workspace=workspace,
+        path_params=path_params or {},
+        query_params=query_params or {},
+    )
+
+
+@pytest.mark.parametrize(
+    ("artifact_path", "expected"),
+    [
+        ("1/run/artifacts/notes.txt", "1"),
+        ("workspaces/team-a/1/run/artifacts/notes.txt", "1"),
+        ("workspaces/team-a/12/run/artifacts", "12"),
+        ("WORKSPACES/team-a/1/run/artifacts/notes.txt", "1"),
+        ("./workspaces/team-a/1/run/artifacts/notes.txt", "1"),
+        (".//workspaces/team-a/1/x", "1"),
+        ("%2e/workspaces/team-a/1/run/file", "1"),
+        ("workspaces/team-a/../1/run/artifacts/notes.txt", None),
+        ("%2e%2e/1/run/artifacts/notes.txt", None),
+        ("workspaces/team-a/1", "1"),
+        ("1", "1"),
+        ("workspaces//1/run/artifacts/notes.txt", None),
+        ("workspaces/team-a/skills/foo/SKILL.md", None),
+        ("run/artifacts/notes.txt", None),
+    ],
+)
+def test_artifact_experiment_id_parses_both_path_layouts(artifact_path, expected):
+    request = _artifact_request(path_params={"artifact_path": artifact_path})
+    assert _get_experiment_id_from_artifact_request(request) == expected
+
+
+def test_artifact_experiment_id_parses_workspace_prefixed_query_path():
+    request = _artifact_request(query_params={"path": "workspaces/team-a/1/run/artifacts"})
+    assert _get_experiment_id_from_artifact_request(request) == "1"
+
+
+@pytest.mark.parametrize(
+    ("artifact_path", "workspace"),
+    [
+        ("workspaces/team-b/1/run/artifacts/notes.txt", "team-a"),
+        ("WORKSPACES/team-b/1/run/artifacts/notes.txt", "team-a"),
+        ("./workspaces/team-b/1", "team-a"),
+        ("workspaces/team-a/1/run/artifacts/notes.txt", None),
+    ],
+)
+def test_artifact_experiment_id_rejects_other_workspace(artifact_path, workspace):
+    request = _artifact_request(path_params={"artifact_path": artifact_path}, workspace=workspace)
+    with pytest.raises(ResourceNameResolutionError, match="targets a different workspace"):
+        _get_experiment_id_from_artifact_request(request)
+
+
+def test_artifact_parser_resolves_name_for_workspace_prefixed_path(monkeypatch):
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.resource_names._resolve_experiment_name_from_experiment_id",
+        lambda experiment_id: f"experiment-{experiment_id}",
+    )
+    request = _artifact_request(
+        path_params={"artifact_path": "workspaces/team-a/1/run/artifacts/notes.txt"}
+    )
+    assert resolve_resource_names(
+        request, (RESOURCE_NAME_PARSER_ARTIFACT_EXPERIMENT_ID_TO_NAME,)
+    ) == ("experiment-1",)
+
+    other_workspace = _artifact_request(
+        path_params={"artifact_path": "workspaces/team-b/1/run/artifacts/notes.txt"}
+    )
+    with pytest.raises(ResourceNameResolutionError):
+        resolve_resource_names(
+            other_workspace, (RESOURCE_NAME_PARSER_ARTIFACT_EXPERIMENT_ID_TO_NAME,)
+        )
 
 
 def test_resolve_resource_names_accepts_gateway_endpoint_id_or_name_selector(monkeypatch):

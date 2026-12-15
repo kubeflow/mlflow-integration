@@ -57,7 +57,9 @@ RESOURCE_NAME_PARSER_GRAPHQL_EXPERIMENT_ID_TO_NAME = "graphql_experiment_id_to_n
 RESOURCE_NAME_PARSER_GRAPHQL_RUN_ID_TO_EXPERIMENT_NAME = "graphql_run_id_to_experiment_name"
 RESOURCE_NAME_PARSER_GRAPHQL_RUN_IDS_TO_EXPERIMENT_NAMES = "graphql_run_ids_to_experiment_names"
 
-_EXPERIMENT_ID_PATTERN = re.compile(r"^(\d+)/")
+# Artifact paths are ``<experiment_id>/...`` or, with workspaces enabled,
+# ``workspaces/<workspace>/<experiment_id>/...``.
+_EXPERIMENT_ID_PATTERN = re.compile(r"^(?:(?i:workspaces)/([^/]+)/)?(\d+)/")
 _GATEWAY_PROXY_ENDPOINT_PATTERN = re.compile(r"^gateway/([^/]+)/invocations$")
 _EXPERIMENT_NAME_CACHE_TTL_SECONDS = 60.0
 _LOOKUP_CACHE_MAX_ENTRIES = 4096
@@ -551,8 +553,23 @@ def _get_experiment_id_from_artifact_request(request_context: AuthorizationReque
     ) or _get_single_value(request_context.query_params, "path")
     if artifact_path is None:
         return None
-    match = _EXPERIMENT_ID_PATTERN.match(artifact_path)
-    return match.group(1) if match else None
+    # Normalize like MLflow's handler: decode as validate_path_is_safe does, drop "."
+    # segments and strip leading slashes; it also serves an id with nothing after it.
+    try:
+        artifact_path = _decode(artifact_path)
+    except ValueError as exc:
+        raise ResourceNameResolutionError("Invalid artifact path.") from exc
+    parts = [part for part in artifact_path.split("/") if part != "."]
+    if ".." in parts:
+        return None
+    match = _EXPERIMENT_ID_PATTERN.match("/".join(parts).lstrip("/") + "/")
+    if match is None:
+        return None
+    path_workspace, experiment_id = match.groups()
+    # A path for another workspace must not be authorized with this workspace's grant.
+    if path_workspace is not None and path_workspace != request_context.workspace:
+        raise ResourceNameResolutionError("Artifact path targets a different workspace.")
+    return experiment_id
 
 
 def _parse_experiment_name(request_context: AuthorizationRequest) -> tuple[str, ...]:
