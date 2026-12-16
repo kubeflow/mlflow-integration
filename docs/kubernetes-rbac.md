@@ -22,6 +22,7 @@ The authorization plugin checks access against resources in the `mlflow.kubeflow
 | `datasets` | `get`, `list`, `create`, `update`, `delete` |
 | `experiments` | `get`, `list`, `create`, `update`, `delete` |
 | `mcpservers` | `get`, `list`, `create`, `update`, `delete` |
+| `skills` | `get`, `list`, `create`, `update`, `delete` |
 | `registeredmodels` | `get`, `list`, `create`, `update`, `delete` |
 | `gatewaysecrets` | `get`, `list`, `create`, `update`, `delete` |
 | `gatewaysecrets/use` | `create` |
@@ -47,6 +48,7 @@ Important details:
 - For `datasets`, the `resourceName` is the dataset name
 - For `experiments`, the `resourceName` is the experiment name
 - For `mcpservers`, the `resourceName` is the MCP server name
+- For `skills`, use the skill name or `@organization/name`
 - For `registeredmodels`, the `resourceName` is the registered model name
 - For `gatewaysecrets`, the `resourceName` is the gateway secret name
 - For `gatewayendpoints`, the `resourceName` is the gateway endpoint name
@@ -67,11 +69,43 @@ This is most useful for single-object operations such as:
 - creating or updating model versions, webhooks, and many gateway resources by name
 - reading artifacts or trace details that resolve back to one experiment
 
-Collection endpoints behave differently:
+Collection searches first check broad `list` permission in the workspace, except
+scorer listing, which retains its existing broad experiment `get` requirement.
+Broad `get` permission without `resourceNames` also permits the original query,
+even when named-scope discovery is unavailable. Otherwise, the plugin
+discovers named `get` grants through Kubernetes
+SelfSubjectRulesReview, validates each name with an access review, and narrows
+the request before MLflow queries storage. The caller's own search filter is
+combined with the authorization scope. If the installed MLflow version cannot
+enforce that scope, the plugin denies the request before dispatch.
 
-- many search and list endpoints now filter request inputs or response items down to the readable experiments
-- MCP registry collection responses filter server and binding items down to the readable MCP servers
-- some endpoints still require broader `list` access and may return `Permission denied` for callers that only have named resources
+`resourceNames: ["*"]` refers to the literal object name `*`; it never grants
+unrestricted collection access. Like any other candidate name, it requires a
+successful named `get` review. Named `list` permission alone does not grant named
+read access.
+
+This applies to experiment, evaluation-dataset, trace, registered-model,
+model-version, MCP server, and MCP access-endpoint searches; batch trace reads;
+scorer listing; and GraphQL model-version search. REST and AJAX variants use the
+same rules. Collection responses are not filtered or backfilled after the query.
+Other collection endpoints that already narrow explicit request IDs retain their
+request-side authorization behavior.
+
+For scorer listing, broad experiment `get` permits both cross-experiment and
+explicit experiment selections without permission discovery. Callers with only
+concrete named experiment `get` grants still have their requests constrained to
+those experiments before storage is queried.
+Scorer selectors in GET JSON bodies are normalized to query parameters even for
+broadly authorized callers. An explicitly empty `experiment_ids` body selector
+is rejected with `INVALID_PARAMETER_VALUE` rather than treated as an unscoped query.
+
+Experiment name-to-ID lookups are cached per workspace for up to 60 seconds, with
+a limit of 4,096 entries per server process. Successful experiment renames and
+deletions through that process clear the reverse lookup cache. Missing names and
+failed lookups are not cached. Changes made outside that process, including
+through another server worker, can leave an old mapping usable until its TTL
+expires; cache hits do not extend that TTL. Kubernetes permission decisions and
+discovered grants retain their separately configured authorization cache TTL.
 
 Use the example manifest below as a starting point for both broad workspace access and name-scoped experiment access:
 
@@ -92,13 +126,64 @@ rules:
     verbs: ["update"]
 ```
 
+## Skill Registry Permissions
+
+Skill versions, tags, and aliases use `update` on the parent `skills` resource; deleting
+that parent uses `delete`. Skill searches require broad `list` permission; named `get` or
+`list` grants do not authorize searches. Uploaded content requires `get` on its skill,
+independently of experiment permissions. Direct artifact writes are denied; register a new
+version to upload content.
+
+Like MCP, version registration requires `update` on the target skill, even when registration
+automatically creates the parent. A named `update` grant therefore permits registering both
+the first and subsequent versions of that skill. Bulk registration requires broad `update`
+on skills. Direct parent creation requires broad `create`.
+
 ## Trusted Proxy Mode
 
 When `MLFLOW_K8S_AUTH_AUTHORIZATION_MODE=subject_access_review`, the MLflow server must also be allowed to create `subjectaccessreviews.authorization.k8s.io`.
 
-That permission is included in:
+That permission is included in [`examples/mlflow-server-rbac.yaml`](../examples/mlflow-server-rbac.yaml).
 
-- [`examples/mlflow-server-rbac.yaml`](../examples/mlflow-server-rbac.yaml)
+In trusted-proxy mode, when a caller lacks broad collection permission, MLflow
+impersonates the forwarded user and groups only to create a
+`SelfSubjectRulesReview` (SSRR). SSRR supplies candidate
+resource names; MLflow confirms each name with a SubjectAccessReview before
+narrowing the collection request.
+
+The server ClusterRole in the example manifest and
+[Helm chart](../charts/mlflow/templates/rbac.yaml) includes:
+
+```yaml
+- apiGroups: ["authentication.k8s.io"]
+  resources: ["users", "groups"]
+  verbs: ["impersonate:user-info"]
+- apiGroups: ["authorization.k8s.io"]
+  resources: ["selfsubjectrulesreviews"]
+  verbs: ["impersonate-on:user-info:create"]
+```
+
+This requires Kubernetes 1.35 with the `ConstrainedImpersonation` feature gate
+enabled, or Kubernetes 1.36+, where it is enabled by default. See
+[Kubernetes constrained impersonation](https://kubernetes.io/docs/reference/access-authn-authz/user-impersonation/#constrained-impersonation).
+If the feature is disabled, unavailable, or denied by RBAC, requests requiring
+named-scope discovery are denied before querying MLflow storage. Broadly
+authorized collection requests continue to work without SSRR. Kubernetes RBAC
+controls access to discovery.
+
+Do not also grant traditional `impersonate` permission: Kubernetes can fall back
+to it, allowing operations beyond SSRR. Administrators can restrict permitted
+identities by splitting the `users` and `groups` identity rule into separate rules
+and adding `resourceNames` containing the allowed usernames and group names to
+each rule. Every forwarded group must be permitted.
+
+These rules cover ordinary users. Forwarded `system:serviceaccount:` and
+`system:node:` identities require separate constrained impersonation modes and
+are not granted discovery by these rules. Their directly authorized operations
+and broadly authorized collection requests continue to work.
+
+The proxy must authenticate callers and strip client-supplied identity headers
+before setting the forwarded user and groups.
 
 ## Token Creation
 

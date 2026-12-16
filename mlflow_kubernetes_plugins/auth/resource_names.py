@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import re
 import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Generic, TypeVar, cast
 
 from mlflow.exceptions import MlflowException
+from mlflow.utils import workspace_context
+from mlflow.utils.uri import _decode, is_file_uri
 
 from mlflow_kubernetes_plugins.auth.request_context import AuthorizationRequest
 
@@ -40,6 +43,8 @@ RESOURCE_NAME_PARSER_TRACE_V3_EXPERIMENT_ID_TO_NAME = "trace_v3_experiment_id_to
 RESOURCE_NAME_PARSER_ARTIFACT_EXPERIMENT_ID_TO_NAME = "artifact_experiment_id_to_name"
 RESOURCE_NAME_PARSER_OTEL_EXPERIMENT_ID_HEADER_TO_NAME = "otel_experiment_id_header_to_name"
 RESOURCE_NAME_PARSER_MCP_SERVER_NAME = "mcp_server_name"
+RESOURCE_NAME_PARSER_SKILL_NAME = "skill_name"
+RESOURCE_NAME_PARSER_SKILL_ARTIFACT_NAME = "skill_artifact_name"
 RESOURCE_NAME_PARSER_GATEWAY_SECRET_ID_TO_NAME = "gateway_secret_id_to_name"
 RESOURCE_NAME_PARSER_OPTIONAL_GATEWAY_SECRET_ID_TO_NAME = "optional_gateway_secret_id_to_name"
 RESOURCE_NAME_PARSER_GATEWAY_ENDPOINT_ID_TO_NAME = "gateway_endpoint_id_to_name"
@@ -73,11 +78,14 @@ class _OptionalRequestParamResult:
     is_explicitly_empty: bool
 
 
-class _NameLookupCache:
+_LookupKey = TypeVar("_LookupKey")
+
+
+class _NameLookupCache(Generic[_LookupKey]):
     def __init__(self, ttl_seconds: float, max_entries: int) -> None:
         self._ttl_seconds = ttl_seconds
         self._max_entries = max_entries
-        self._entries: OrderedDict[str, tuple[str, float]] = OrderedDict()
+        self._entries: OrderedDict[_LookupKey, tuple[str, float]] = OrderedDict()
         self._lock = threading.RLock()
 
     def _reap_expired(self, now: float) -> None:
@@ -87,7 +95,7 @@ class _NameLookupCache:
         for cache_key in expired_keys:
             self._entries.pop(cache_key, None)
 
-    def get(self, cache_key: str) -> str | None:
+    def get(self, cache_key: _LookupKey) -> str | None:
         with self._lock:
             entry = self._entries.get(cache_key)
             if entry is None:
@@ -100,7 +108,7 @@ class _NameLookupCache:
             self._entries.pop(cache_key, None)
         return None
 
-    def set(self, cache_key: str, name: str) -> None:
+    def set(self, cache_key: _LookupKey, name: str) -> None:
         with self._lock:
             now = time.time()
             self._reap_expired(now)
@@ -109,16 +117,57 @@ class _NameLookupCache:
                 self._entries.popitem(last=False)
             self._entries[cache_key] = (name, now + self._ttl_seconds)
 
-    def invalidate(self, cache_key: str) -> None:
+    def invalidate(self, cache_key: _LookupKey) -> None:
         with self._lock:
             self._entries.pop(cache_key, None)
 
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
 
-_experiment_name_cache = _NameLookupCache(
+
+@dataclass(frozen=True)
+class _ExperimentNameLookupKey:
+    workspace: str | None
+    name: str
+
+
+class _ExperimentIdLookupCache(_NameLookupCache[_ExperimentNameLookupKey]):
+    def __init__(self, ttl_seconds: float, max_entries: int) -> None:
+        super().__init__(ttl_seconds, max_entries)
+        self._generation = 0
+
+    def resolve(
+        self, key: _ExperimentNameLookupKey, lookup: Callable[[], str | None]
+    ) -> str | None:
+        with self._lock:
+            if cached_id := self.get(key):
+                return cached_id
+            generation = self._generation
+
+        # Do not hold the cache lock while querying storage.
+        experiment_id = lookup()
+        with self._lock:
+            # A concurrent rename/delete must not leave a stale mapping cached.
+            if experiment_id is not None and generation == self._generation:
+                self.set(key, experiment_id)
+        return experiment_id
+
+    def clear(self) -> None:
+        with self._lock:
+            self._generation += 1
+            super().clear()
+
+
+_experiment_name_cache = _NameLookupCache[str](
     _EXPERIMENT_NAME_CACHE_TTL_SECONDS,
     max_entries=_LOOKUP_CACHE_MAX_ENTRIES,
 )
-_run_experiment_name_cache = _NameLookupCache(
+_run_experiment_name_cache = _NameLookupCache[str](
+    _EXPERIMENT_NAME_CACHE_TTL_SECONDS,
+    max_entries=_LOOKUP_CACHE_MAX_ENTRIES,
+)
+_experiment_id_cache = _ExperimentIdLookupCache(
     _EXPERIMENT_NAME_CACHE_TTL_SECONDS,
     max_entries=_LOOKUP_CACHE_MAX_ENTRIES,
 )
@@ -305,6 +354,36 @@ def _resolve_experiment_name_from_experiment_id(experiment_id: str) -> str:
         )
     _experiment_name_cache.set(experiment_id, experiment_name)
     return experiment_name
+
+
+def _lookup_experiment_id_by_name(store, name: str) -> str | None:
+    try:
+        experiment = store.get_experiment_by_name(name)
+    except MlflowException as exc:
+        raise ResourceNameResolutionError(f"Could not resolve experiment named '{name}'.") from exc
+    if experiment is None:
+        return None
+    if getattr(experiment, "name", None) != name:
+        raise ResourceNameResolutionError("Experiment name lookup returned a different name.")
+    experiment_id = _normalize_string(getattr(experiment, "experiment_id", None))
+    if experiment_id is None:
+        raise ResourceNameResolutionError("Experiment name lookup returned no ID.")
+    return experiment_id
+
+
+def resolve_experiment_ids_from_names(names: tuple[str, ...]) -> tuple[str, ...]:
+    """Resolve already-authorized names with a bounded, workspace-scoped cache."""
+    store = _get_tracking_store()
+    workspace = workspace_context.get_request_workspace()
+    experiment_ids: list[str] = []
+    for name in dict.fromkeys(names):
+        experiment_id = _experiment_id_cache.resolve(
+            _ExperimentNameLookupKey(workspace, name),
+            lambda: _lookup_experiment_id_by_name(store, name),
+        )
+        if experiment_id is not None:
+            experiment_ids.append(experiment_id)
+    return tuple(dict.fromkeys(experiment_ids))
 
 
 def _resolve_experiment_name_from_run_id(run_id: str) -> str:
@@ -677,6 +756,73 @@ def _parse_mcp_server_name(request_context: AuthorizationRequest) -> tuple[str, 
     return (_get_request_param(request_context, "name"),)
 
 
+def _skill_resource_name(name: object, organization: object = "") -> str:
+    if not isinstance(name, str) or not name or "/" in name or name.startswith("@"):
+        raise ResourceNameResolutionError("Invalid skill name.")
+    if not isinstance(organization, str) or "/" in organization or organization.startswith("@"):
+        raise ResourceNameResolutionError("Invalid skill organization.")
+    return f"@{organization}/{name}" if organization else name
+
+
+def _parse_skill_name(request_context: AuthorizationRequest) -> tuple[str, ...]:
+    # Path identity is authoritative, including the absence of an organization.
+    return (
+        _skill_resource_name(
+            _get_single_value(request_context.path_params, "name"),
+            request_context.path_params.get("organization", ""),
+        ),
+    )
+
+
+def _get_skill_artifact_path(request_context: AuthorizationRequest) -> str | None:
+    """Read MLflow's effective artifact path and validate any workspace prefix."""
+    if "artifact_path" in request_context.path_params:
+        artifact_path = request_context.path_params["artifact_path"]
+    elif request_context.method == "GET" and request_context.query_params:
+        # MLflow ignores the whole GET body whenever any query parameters exist.
+        artifact_path = request_context.query_params.get("path")
+    else:
+        body = request_context.json_body
+        # MLflow also accepts legacy clients that JSON-encode the body twice.
+        if isinstance(body, str):
+            try:
+                body = json.loads(body)
+            except json.JSONDecodeError as exc:
+                raise ResourceNameResolutionError("Invalid artifact path.") from exc
+        artifact_path = (
+            cast(dict[str, object], body).get("path") if isinstance(body, dict) else None
+        )
+    if artifact_path is None:
+        return None
+    if not isinstance(artifact_path, str):
+        raise ResourceNameResolutionError("Invalid artifact path.")
+    try:
+        artifact_path = _decode(artifact_path)
+        file_uri = is_file_uri(artifact_path)
+    except ValueError as exc:
+        raise ResourceNameResolutionError("Invalid artifact path.") from exc
+    # MLflow converts file URIs to local paths, including an empty artifact root.
+    if file_uri:
+        raise ResourceNameResolutionError("File URIs are not allowed in artifact paths.")
+    segments = artifact_path.lstrip("/").split("/", 2)
+    if segments[0] == "workspaces" and len(segments) >= 2:
+        if not segments[1] or segments[1] != request_context.workspace:
+            raise ResourceNameResolutionError("Artifact path targets a different workspace.")
+        return segments[2] if len(segments) == 3 else ""
+    return artifact_path
+
+
+def _parse_skill_artifact_name(request_context: AuthorizationRequest) -> tuple[str, ...]:
+    artifact_path = _get_skill_artifact_path(request_context)
+    if artifact_path is None:
+        raise ResourceNameResolutionError("Invalid skill artifact path.")
+    artifact_paths = importlib.import_module("mlflow.store.tracking.skill_registry.artifact_paths")
+    identity = artifact_paths.parse_skill_upload_path(artifact_path)
+    if identity is None:
+        raise ResourceNameResolutionError("Invalid skill artifact path.")
+    return (_skill_resource_name(identity.name, identity.organization),)
+
+
 def _parse_gateway_secret_id_to_name(request_context: AuthorizationRequest) -> tuple[str, ...]:
     return (
         _resolve_gateway_secret_name_from_secret_id(
@@ -945,6 +1091,8 @@ RESOURCE_NAME_PARSERS: dict[str, "Callable[[AuthorizationRequest], tuple[str, ..
         _parse_otel_experiment_id_header_to_name
     ),
     RESOURCE_NAME_PARSER_MCP_SERVER_NAME: _parse_mcp_server_name,
+    RESOURCE_NAME_PARSER_SKILL_NAME: _parse_skill_name,
+    RESOURCE_NAME_PARSER_SKILL_ARTIFACT_NAME: _parse_skill_artifact_name,
     RESOURCE_NAME_PARSER_GATEWAY_SECRET_ID_TO_NAME: _parse_gateway_secret_id_to_name,
     RESOURCE_NAME_PARSER_OPTIONAL_GATEWAY_SECRET_ID_TO_NAME: (
         _parse_optional_gateway_secret_id_to_name
@@ -993,6 +1141,7 @@ def resolve_resource_names(
 
 
 def update_experiment_name_cache(experiment_id: str, experiment_name: str) -> None:
+    _experiment_id_cache.clear()
     normalized_id = _normalize_string(experiment_id)
     normalized_name = _normalize_string(experiment_name)
     if normalized_id is None or normalized_name is None:
@@ -1006,13 +1155,19 @@ def apply_response_cache_updates(
     *,
     status_code: int,
 ) -> None:
-    """Refresh short-lived name caches from successful write responses.
-
-    Today this is used to keep experiment-id-to-name fallback lookups current after renames so
-    follow-up resourceName authorization checks can avoid a tracking-store round trip.
-    """
+    """Refresh or invalidate experiment-name cache entries after successful writes."""
     if status_code >= 400:
         return
+
+    if request_context.path in {
+        "/api/2.0/mlflow/experiments/delete",
+        "/ajax-api/2.0/mlflow/experiments/delete",
+    }:
+        _experiment_id_cache.clear()
+        try:
+            _experiment_name_cache.invalidate(_get_request_param(request_context, "experiment_id"))
+        except ResourceNameResolutionError:
+            pass
 
     parser_ids = {parser_id for rule in rules for parser_id in rule.resource_name_parsers}
     if {
@@ -1025,6 +1180,8 @@ def apply_response_cache_updates(
                 _get_request_param(request_context, "new_name"),
             )
         except ResourceNameResolutionError:
+            _experiment_id_cache.clear()
+            _experiment_name_cache.clear()
             return
 
 
@@ -1045,6 +1202,8 @@ __all__ = [
     "RESOURCE_NAME_PARSER_ISSUE_ID_TO_EXPERIMENT_NAME",
     "RESOURCE_NAME_PARSER_JOB_ID_TO_EXPERIMENT_NAME",
     "RESOURCE_NAME_PARSER_MCP_SERVER_NAME",
+    "RESOURCE_NAME_PARSER_SKILL_NAME",
+    "RESOURCE_NAME_PARSER_SKILL_ARTIFACT_NAME",
     "RESOURCE_NAME_PARSER_MODEL_ID_TO_EXPERIMENT_NAME",
     "RESOURCE_NAME_PARSER_NEW_EXPERIMENT_NAME",
     "RESOURCE_NAME_PARSER_NEW_REGISTERED_MODEL_NAME",

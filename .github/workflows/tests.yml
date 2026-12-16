@@ -80,23 +80,25 @@ jobs:
   lint-and-test:
     runs-on: ubuntu-latest
     needs: pre-commit
-    name: lint-and-test (${{ matrix.python-version }}, mlflow ${{ matrix.mlflow-version }})
+    name: lint-and-test (${{ matrix.python-version }}, mlflow ${{ matrix.mlflow-version }}, kubernetes ${{ matrix.kubernetes-version }})
     env:
       UV_RUN: uv run --no-sync
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.12", "3.13", "3.14"]
-        # Keep quoted so YAML does not coerce 3.10 to 3.1.
-        mlflow-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
-        exclude:
-          - python-version: "3.14"
-            mlflow-version: "3.14"
+        mlflow-version: ["3.17", "f566a42"]
+        kubernetes-version: [">=29.0.0"]
         include:
-          # Temporary baseline. Once request-side collection scoping lands, rebase on MLflow 3.17
-          # and replace this entry with "3.17".
+          - mlflow-version: "3.17"
+            mlflow-requirement: "mlflow~=3.17.0"
+          # Skill registry support: replace this commit with released MLflow 3.18.
+          - mlflow-version: "f566a42"
+            mlflow-requirement: "mlflow @ git+https://github.com/mlflow/mlflow.git@f566a42d64fce8997fe187edb5229221ace09713"
           - python-version: "3.12"
-            mlflow-version: "upstream-pre-request-auth"
+            mlflow-version: "3.17"
+            kubernetes-version: "==29.0.0"
+            mlflow-requirement: "mlflow~=3.17.0"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
@@ -105,21 +107,11 @@ jobs:
           enable-cache: true
 
       - name: Install dependencies
+        env:
+          MLFLOW_REQUIREMENT: ${{ matrix.mlflow-requirement }}
         run: |
           uv venv
-          if [[ "${{ matrix.mlflow-version }}" == "upstream-pre-request-auth" ]]; then
-            uv pip install --no-deps -e .
-            uv pip install \
-              "mlflow @ https://github.com/mlflow/mlflow/archive/aebec5c03a3cc8e97f2dd0ba30217ef946e1c218.tar.gz" \
-              kubernetes \
-              graphql-core \
-              httpx \
-              pytest \
-              pytest-mock \
-              ruff
-          else
-            uv pip install -e ".[dev]" "mlflow~=${{ matrix.mlflow-version }}.0"
-          fi
+          uv pip install -e ".[dev]" "$MLFLOW_REQUIREMENT" "kubernetes${{ matrix.kubernetes-version }}"
 
       - name: Lint
         run: make python-lint
@@ -129,16 +121,16 @@ jobs:
 
   test-static-prefix:
     runs-on: ubuntu-latest
-    name: test-static-prefix (3.12, mlflow ${{ matrix.mlflow-version }})
+    name: test-static-prefix (3.12, mlflow ${{ matrix.mlflow.name }})
     strategy:
       fail-fast: false
       matrix:
-        # Keep quoted so YAML does not coerce 3.10 to 3.1.
-        mlflow-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
-        include:
-          # Temporary baseline. Once request-side collection scoping lands, rebase on MLflow 3.17
-          # and replace this entry with "3.17".
-          - mlflow-version: "upstream-pre-request-auth"
+        mlflow:
+          - name: "3.17"
+            requirement: "mlflow~=3.17.0"
+          # Skill registry support: replace this commit with released MLflow 3.18.
+          - name: "f566a42"
+            requirement: "mlflow @ git+https://github.com/mlflow/mlflow.git@f566a42d64fce8997fe187edb5229221ace09713"
     env:
       _MLFLOW_STATIC_PREFIX: /mlflow
       UV_RUN: uv run --no-sync
@@ -150,20 +142,11 @@ jobs:
           enable-cache: true
 
       - name: Install dependencies
+        env:
+          MLFLOW_REQUIREMENT: ${{ matrix.mlflow.requirement }}
         run: |
           uv venv
-          if [[ "${{ matrix.mlflow-version }}" == "upstream-pre-request-auth" ]]; then
-            uv pip install --no-deps -e .
-            uv pip install \
-              "mlflow @ https://github.com/mlflow/mlflow/archive/aebec5c03a3cc8e97f2dd0ba30217ef946e1c218.tar.gz" \
-              kubernetes \
-              graphql-core \
-              httpx \
-              pytest \
-              pytest-mock
-          else
-            uv pip install -e ".[dev]" "mlflow~=${{ matrix.mlflow-version }}.0"
-          fi
+          uv pip install -e ".[dev]" "$MLFLOW_REQUIREMENT"
 
       - name: Run tests with static prefix
         run: make python-test

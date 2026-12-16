@@ -8,12 +8,13 @@ import json
 import time
 from hashlib import sha256
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import mlflow_kubernetes_plugins.auth.resource_names as resource_names_mod
 import pytest
 from fastapi.testclient import TestClient
 from flask import Flask, request
+from kubernetes import client
 from mlflow.exceptions import MlflowException
 from mlflow.protos import databricks_pb2
 from mlflow.protos.model_registry_pb2 import (
@@ -23,6 +24,7 @@ from mlflow.protos.model_registry_pb2 import (
     GetModelVersion,
     GetRegisteredModel,
     RenameRegisteredModel,
+    SearchRegisteredModels,
 )
 from mlflow.protos.service_pb2 import (
     AddDatasetToExperiments,
@@ -54,7 +56,10 @@ from mlflow.protos.service_pb2 import (
     ListScorers,
     ListWorkspaces,
     RemoveDatasetFromExperiments,
+    SearchEvaluationDatasets,
+    SearchExperiments,
     SearchPromptOptimizationJobs,
+    SearchTraces,
     SetDatasetTags,
     SetGatewayEndpointTag,
     StartTraceV3,
@@ -70,6 +75,9 @@ from mlflow_kubernetes_plugins.auth._compat import (
     HAS_MLFLOW_3_13_AUTH_SURFACE,
     HAS_MLFLOW_3_14_AUTH_SURFACE,
     HAS_MLFLOW_3_15_AUTH_SURFACE,
+    HAS_MLFLOW_3_16_AUTH_SURFACE,
+    HAS_MLFLOW_3_17_AUTH_SURFACE,
+    HAS_SKILL_REGISTRY,
     AddGuardrailToEndpoint,
     AddItemsToReviewQueue,
     BatchGetTraceInfos,
@@ -112,23 +120,31 @@ from mlflow_kubernetes_plugins.auth._compat import (
 )
 from mlflow_kubernetes_plugins.auth.authorizer import (
     AuthorizationMode,
+    CollectionScope,
     KubernetesAuthConfig,
     KubernetesAuthorizer,
     _AuthorizationCache,
     _AuthorizationCacheKey,
-    _CacheEntry,
+    _ImpersonatingRESTClient,
+    _RulesReviewCache,
+    _RulesReviewCacheKey,
 )
 from mlflow_kubernetes_plugins.auth.collection_filters import (
+    COLLECTION_POLICY_BROAD_ONLY,
+    COLLECTION_POLICY_REQUEST_AUTHORIZED_EXPERIMENT_IDS,
+    COLLECTION_POLICY_REQUEST_BATCH_GET_TRACE_INFOS,
+    COLLECTION_POLICY_REQUEST_BATCH_GET_TRACES,
     COLLECTION_POLICY_REQUEST_EXPERIMENT_ID,
     COLLECTION_POLICY_REQUEST_EXPERIMENT_IDS,
+    COLLECTION_POLICY_REQUEST_LIST_SCORERS,
     COLLECTION_POLICY_REQUEST_RUN_IDS,
-    COLLECTION_POLICY_RESPONSE_EXPERIMENTS,
-    COLLECTION_POLICY_RESPONSE_MCP_ACCESS_ENDPOINTS,
-    COLLECTION_POLICY_RESPONSE_MCP_SERVERS,
-    COLLECTION_POLICY_RESPONSE_SCORERS,
-    COLLECTION_POLICY_RESPONSE_TRACES,
+    COLLECTION_POLICY_REQUEST_SEARCH_DATASETS,
+    COLLECTION_POLICY_REQUEST_SEARCH_EXPERIMENTS,
+    COLLECTION_POLICY_REQUEST_SEARCH_MCP_ACCESS_ENDPOINTS,
+    COLLECTION_POLICY_REQUEST_SEARCH_MCP_SERVERS,
+    COLLECTION_POLICY_REQUEST_SEARCH_MODEL_VERSIONS,
+    COLLECTION_POLICY_REQUEST_SEARCH_REGISTERED_MODELS,
     apply_request_collection_filter,
-    apply_response_collection_filters,
 )
 from mlflow_kubernetes_plugins.auth.compiler import (
     _compile_named_path_pattern,
@@ -151,6 +167,7 @@ from mlflow_kubernetes_plugins.auth.constants import (
     RESOURCE_GATEWAY_SECRETS,
     RESOURCE_MCP_SERVERS,
     RESOURCE_REGISTERED_MODELS,
+    RESOURCE_SKILLS,
     WORKSPACES_ENABLED_ENV,
 )
 from mlflow_kubernetes_plugins.auth.core import (
@@ -189,6 +206,7 @@ from mlflow_kubernetes_plugins.auth.resource_names import (
     ResourceNameResolutionError,
     _NameLookupCache,
     apply_response_cache_updates,
+    resolve_experiment_ids_from_names,
     resolve_resource_names,
 )
 from mlflow_kubernetes_plugins.auth.rules import (
@@ -197,8 +215,6 @@ from mlflow_kubernetes_plugins.auth.rules import (
     AuthorizationRule,
     _normalize_rules,
 )
-from mlflow_kubernetes_plugins.auth.rules_v3_14 import apply_v3_14_deltas
-from mlflow_kubernetes_plugins.auth.rules_v3_15 import apply_mcp_registry_deltas
 
 from conftest import _authorize_request
 
@@ -342,6 +358,19 @@ def test_canonicalize_path_static_prefix_applies_to_supported_route_families(mon
 
 
 @pytest.mark.parametrize(
+    "path",
+    [
+        "/gateway/mlflow/v1/models",
+        "/gateway/typesafe/v1/systemone",
+        "/v1/traces",
+    ],
+)
+def test_canonicalize_gateway_and_otel_paths_with_static_prefix(monkeypatch, path):
+    monkeypatch.setenv(STATIC_PREFIX_ENV_VAR, "/mlflow")
+    assert _canonicalize_path(raw_path=f"/mlflow{path}") == path
+
+
+@pytest.mark.parametrize(
     ("static_prefix", "kwargs", "expected"),
     [
         (
@@ -449,6 +478,25 @@ def test_kubernetes_auth_config_defaults_enable_workspaces():
 
     assert config.workspaces_enabled is True
     assert config.namespace is None
+
+
+def test_kubernetes_auth_config_preserves_positional_argument_order():
+    config = KubernetesAuthConfig(
+        60,
+        "email",
+        AuthorizationMode.SUBJECT_ACCESS_REVIEW,
+        "x-user",
+        "x-groups",
+        ",",
+        False,
+        "team-a",
+    )
+
+    assert config.user_header == "x-user"
+    assert config.groups_header == "x-groups"
+    assert config.groups_separator == ","
+    assert config.workspaces_enabled is False
+    assert config.namespace == "team-a"
 
 
 def test_kubernetes_auth_config_invalid_workspaces_enabled(monkeypatch):
@@ -624,7 +672,10 @@ def test_get_workspace_is_denied_when_workspaces_are_disabled(monkeypatch):
 
 
 def test_graphql_middleware_uses_resolved_authorization_workspace():
-    middleware = KubernetesGraphQLAuthorizationMiddleware(authorizer=Mock())
+    authorizer = Mock()
+    authorizer.is_allowed.return_value = False
+    authorizer.discover_collection_scope.return_value = CollectionScope(names=("model-a",))
+    middleware = KubernetesGraphQLAuthorizationMiddleware(authorizer=authorizer)
     info = SimpleNamespace(field_name="mlflowSearchModelVersions")
     auth_result = _AuthorizationResult(
         identity=_RequestIdentity(token="graphql-token"),
@@ -643,16 +694,17 @@ def test_graphql_middleware_uses_resolved_authorization_workspace():
 
     token = _AUTHORIZATION_HANDLED.set(auth_result)
     try:
-        with patch(
-            "mlflow_kubernetes_plugins.auth.graphql.filter_graphql_model_versions_result",
-            return_value={"filtered": True},
-        ) as mock_filter:
-            result = middleware.resolve(lambda root, info, **args: {"raw": True}, None, info)
+        result = middleware.resolve(
+            lambda root, info, **args: {"filter": args["input"]["filter"]},
+            None,
+            info,
+            input={"filter": ""},
+        )
     finally:
         _AUTHORIZATION_HANDLED.reset(token)
 
-    assert result == {"filtered": True}
-    assert mock_filter.call_args.kwargs["workspace_name"] == "team-a"
+    assert result == {"filter": "name = 'model-a'"}
+    assert authorizer.discover_collection_scope.call_args.args[2] == "team-a"
 
 
 def _build_workspace_app(monkeypatch):
@@ -2572,7 +2624,7 @@ def test_authorize_request_denies_targeted_list_scorers_without_experiment_acces
         "get",
         resource=RESOURCE_EXPERIMENTS,
         resource_name_parsers=(RESOURCE_NAME_PARSER_EXPERIMENT_ID_TO_NAME,),
-        collection_policy=COLLECTION_POLICY_RESPONSE_SCORERS,
+        collection_policy="legacy_scorer_policy",
         fallback_to_collection_policy_on_missing_resource_reference=True,
     )
     monkeypatch.setattr(
@@ -2618,7 +2670,7 @@ def test_authorize_request_uses_targeted_experiment_access_for_list_scorers(monk
         "get",
         resource=RESOURCE_EXPERIMENTS,
         resource_name_parsers=(RESOURCE_NAME_PARSER_EXPERIMENT_ID_TO_NAME,),
-        collection_policy=COLLECTION_POLICY_RESPONSE_SCORERS,
+        collection_policy="legacy_scorer_policy",
         fallback_to_collection_policy_on_missing_resource_reference=True,
     )
     monkeypatch.setattr(
@@ -2634,7 +2686,7 @@ def test_authorize_request_uses_targeted_experiment_access_for_list_scorers(monk
         lambda experiment_id: "exp-a",
     )
 
-    result = _authorize_request(
+    _authorize_request(
         AuthorizationRequest(
             authorization_header="Bearer scorer-token",
             forwarded_access_token=None,
@@ -2649,12 +2701,11 @@ def test_authorize_request_uses_targeted_experiment_access_for_list_scorers(monk
         config_values=KubernetesAuthConfig(),
     )
 
-    assert result.response_filter_required is False
     second_call = authorizer.is_allowed.call_args_list[1]
     assert second_call.kwargs == {"resource_name": "exp-a"}
 
 
-def test_authorize_request_marks_cross_experiment_list_scorers_for_response_filter(monkeypatch):
+def test_legacy_response_policy_does_not_enable_response_filter(monkeypatch):
     authorizer = Mock()
     authorizer.is_allowed.side_effect = lambda *args, **kwargs: (
         args[1] == RESOURCE_EXPERIMENTS and kwargs.get("resource_name") is None
@@ -2663,7 +2714,7 @@ def test_authorize_request_marks_cross_experiment_list_scorers_for_response_filt
         "get",
         resource=RESOURCE_EXPERIMENTS,
         resource_name_parsers=(RESOURCE_NAME_PARSER_EXPERIMENT_ID_TO_NAME,),
-        collection_policy=COLLECTION_POLICY_RESPONSE_SCORERS,
+        collection_policy="legacy_scorer_policy",
         fallback_to_collection_policy_on_missing_resource_reference=True,
     )
     monkeypatch.setattr(
@@ -2675,7 +2726,7 @@ def test_authorize_request_marks_cross_experiment_list_scorers_for_response_filt
         lambda token, claim: "k8s-user",
     )
 
-    result = _authorize_request(
+    _authorize_request(
         AuthorizationRequest(
             authorization_header="Bearer scorer-token",
             forwarded_access_token=None,
@@ -2689,11 +2740,10 @@ def test_authorize_request_marks_cross_experiment_list_scorers_for_response_filt
         config_values=KubernetesAuthConfig(),
     )
 
-    assert result.response_filter_required is True
     assert authorizer.is_allowed.call_count == 1
 
 
-def test_authorize_request_treats_blank_experiment_id_as_cross_experiment_list_for_scorers(
+def test_legacy_response_policy_denies_blank_experiment_id_without_permission(
     monkeypatch,
 ):
     authorizer = Mock()
@@ -2702,7 +2752,7 @@ def test_authorize_request_treats_blank_experiment_id_as_cross_experiment_list_f
         "get",
         resource=RESOURCE_EXPERIMENTS,
         resource_name_parsers=(RESOURCE_NAME_PARSER_EXPERIMENT_ID_TO_NAME,),
-        collection_policy=COLLECTION_POLICY_RESPONSE_SCORERS,
+        collection_policy="legacy_scorer_policy",
         fallback_to_collection_policy_on_missing_resource_reference=True,
     )
     monkeypatch.setattr(
@@ -2714,22 +2764,21 @@ def test_authorize_request_treats_blank_experiment_id_as_cross_experiment_list_f
         lambda token, claim: "k8s-user",
     )
 
-    result = _authorize_request(
-        AuthorizationRequest(
-            authorization_header="Bearer scorer-token",
-            forwarded_access_token=None,
-            remote_user_header_value=None,
-            remote_groups_header_value=None,
-            path="/ajax-api/3.0/mlflow/scorers/list",
-            method="GET",
-            workspace="team-a",
-            query_params={"experiment_id": ""},
-        ),
-        authorizer=authorizer,
-        config_values=KubernetesAuthConfig(),
-    )
-
-    assert result.response_filter_required is True
+    with pytest.raises(MlflowException, match="Permission denied"):
+        _authorize_request(
+            AuthorizationRequest(
+                authorization_header="Bearer scorer-token",
+                forwarded_access_token=None,
+                remote_user_header_value=None,
+                remote_groups_header_value=None,
+                path="/ajax-api/3.0/mlflow/scorers/list",
+                method="GET",
+                workspace="team-a",
+                query_params={"experiment_id": ""},
+            ),
+            authorizer=authorizer,
+            config_values=KubernetesAuthConfig(),
+        )
 
 
 def test_authorize_request_rejects_whitespace_only_experiment_id_for_scorers(monkeypatch):
@@ -2739,7 +2788,7 @@ def test_authorize_request_rejects_whitespace_only_experiment_id_for_scorers(mon
         "get",
         resource=RESOURCE_EXPERIMENTS,
         resource_name_parsers=(RESOURCE_NAME_PARSER_EXPERIMENT_ID_TO_NAME,),
-        collection_policy=COLLECTION_POLICY_RESPONSE_SCORERS,
+        collection_policy="legacy_scorer_policy",
         fallback_to_collection_policy_on_missing_resource_reference=True,
     )
     monkeypatch.setattr(
@@ -2770,7 +2819,8 @@ def test_authorize_request_rejects_whitespace_only_experiment_id_for_scorers(mon
     assert exc.value.error_code == databricks_pb2.ErrorCode.Name(databricks_pb2.PERMISSION_DENIED)
 
 
-def test_authorize_request_prefilters_run_ids_after_broad_denial(monkeypatch):
+@pytest.mark.parametrize("use_get_body", [False, True])
+def test_authorize_request_prefilters_run_ids_after_broad_denial(monkeypatch, use_get_body):
     authorizer = Mock()
     authorizer.is_allowed.side_effect = lambda *args, **kwargs: (
         kwargs.get("resource_name") == "exp-a"
@@ -2793,6 +2843,8 @@ def test_authorize_request_prefilters_run_ids_after_broad_denial(monkeypatch):
         lambda run_id: {"run-1": "exp-a", "run-2": "exp-b"}[run_id],
     )
 
+    payload = {"run_ids": ["run-1", "run-2"], "metric_key": "loss"}
+    load_body = AsyncMock(return_value=payload)
     result = _authorize_request(
         AuthorizationRequest(
             authorization_header="Bearer filter-token",
@@ -2802,16 +2854,24 @@ def test_authorize_request_prefilters_run_ids_after_broad_denial(monkeypatch):
             path="/ajax-api/2.0/mlflow/metrics/get-history-bulk",
             method="GET",
             workspace="team-a",
-            query_params={"run_ids": ["run-1", "run-2"], "metric_key": "loss"},
+            query_params={} if use_get_body else payload,
+            ensure_json_body=load_body,
         ),
         authorizer=authorizer,
         config_values=KubernetesAuthConfig(),
     )
 
-    assert result.request_context.query_params == {
+    filtered_payload = {
         "run_ids": ["run-1"],
         "metric_key": "loss",
     }
+    if use_get_body:
+        load_body.assert_awaited_once_with()
+        assert result.request_context.json_body == filtered_payload
+        assert result.request_context.query_params == {}
+    else:
+        load_body.assert_not_awaited()
+        assert result.request_context.query_params == filtered_payload
 
 
 def test_apply_request_collection_filter_keeps_run_id_sources_separate(monkeypatch):
@@ -3126,6 +3186,9 @@ def test_gateway_invocation_routes_require_use():
         ("/gateway/gemini/v1beta/models/<endpoint_name>:generateContent", "POST"),
         ("/gateway/gemini/v1beta/models/<endpoint_name>:streamGenerateContent", "POST"),
     ]
+    if HAS_MLFLOW_3_17_AUTH_SURFACE:
+        routes.append(("/gateway/typesafe/v1/systemone", "POST"))
+
     for route in routes:
         rule = PATH_AUTHORIZATION_RULES[route]
         assert (rule.verb, rule.resource, rule.subresource) == (
@@ -3188,7 +3251,7 @@ def test_mlflow_311_request_authorization_rules_cover_new_endpoints():
 
     assert (
         REQUEST_AUTHORIZATION_RULES[BatchGetTraceInfos].collection_policy
-        == COLLECTION_POLICY_RESPONSE_TRACES
+        == COLLECTION_POLICY_REQUEST_BATCH_GET_TRACE_INFOS
     )
     assert REQUEST_AUTHORIZATION_RULES[CreateIssue].resource_name_parsers == (
         RESOURCE_NAME_PARSER_EXPERIMENT_ID_TO_NAME,
@@ -3299,9 +3362,7 @@ def test_mlflow_313_request_authorization_rules_cover_cross_experiment_list_scor
     assert REQUEST_AUTHORIZATION_RULES[ListScorers] == AuthorizationRule(
         "get",
         resource=RESOURCE_EXPERIMENTS,
-        resource_name_parsers=(RESOURCE_NAME_PARSER_EXPERIMENT_ID_TO_NAME,),
-        collection_policy=COLLECTION_POLICY_RESPONSE_SCORERS,
-        fallback_to_collection_policy_on_missing_resource_reference=True,
+        collection_policy=COLLECTION_POLICY_REQUEST_LIST_SCORERS,
     )
     assert PATH_AUTHORIZATION_RULES[
         ("/ajax-api/3.0/mlflow/assistant/providers/<provider>/models", "GET")
@@ -3390,10 +3451,16 @@ def test_mlflow_315_request_authorization_rules_cover_new_endpoints():
 
     artifact_path_parsers = (RESOURCE_NAME_PARSER_ARTIFACT_EXPERIMENT_ID_TO_NAME,)
     artifact_get_rule = AuthorizationRule(
-        "get", resource=RESOURCE_EXPERIMENTS, resource_name_parsers=artifact_path_parsers
+        "get",
+        resource=RESOURCE_EXPERIMENTS,
+        resource_name_parsers=artifact_path_parsers,
+        check_skill_artifact_permissions=HAS_SKILL_REGISTRY,
     )
     artifact_put_rule = AuthorizationRule(
-        "update", resource=RESOURCE_EXPERIMENTS, resource_name_parsers=artifact_path_parsers
+        "update",
+        resource=RESOURCE_EXPERIMENTS,
+        resource_name_parsers=artifact_path_parsers,
+        check_skill_artifact_permissions=HAS_SKILL_REGISTRY,
     )
     for prefix in (
         "/api/2.0/mlflow-artifacts/artifacts/<path:artifact_path>",
@@ -3401,6 +3468,97 @@ def test_mlflow_315_request_authorization_rules_cover_new_endpoints():
     ):
         assert PATH_AUTHORIZATION_RULES[(prefix, "GET")] == artifact_get_rule
         assert PATH_AUTHORIZATION_RULES[(prefix, "PUT")] == artifact_put_rule
+
+
+def test_mlflow_316_assistant_tool_result_authorization():
+    if not HAS_MLFLOW_3_16_AUTH_SURFACE:
+        pytest.skip("Installed MLflow version does not expose the 3.16 assistant route.")
+
+    assert PATH_AUTHORIZATION_RULES[
+        ("/ajax-api/3.0/mlflow/assistant/sessions/<session_id>/tool-result", "POST")
+    ] == AuthorizationRule("update", resource=RESOURCE_ASSISTANTS)
+
+
+def test_mlflow_317_gateway_authorization():
+    if not HAS_MLFLOW_3_17_AUTH_SURFACE:
+        pytest.skip("Installed MLflow version does not expose the 3.17 gateway routes.")
+
+    assert PATH_AUTHORIZATION_RULES[("/gateway/mlflow/v1/models", "GET")] == AuthorizationRule(
+        "list", resource=RESOURCE_GATEWAY_ENDPOINTS, collection_policy=COLLECTION_POLICY_BROAD_ONLY
+    )
+    assert PATH_AUTHORIZATION_RULES[
+        ("/gateway/typesafe/v1/systemone", "POST")
+    ] == AuthorizationRule(
+        "create",
+        resource=RESOURCE_GATEWAY_ENDPOINTS,
+        subresource="use",
+        resource_name_parsers=(RESOURCE_NAME_PARSER_GATEWAY_PROXY_ENDPOINT_NAME,),
+    )
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_mlflow_317_typesafe_requires_use_on_selected_endpoint(monkeypatch, allowed):
+    if not HAS_MLFLOW_3_17_AUTH_SURFACE:
+        pytest.skip("Installed MLflow version does not expose the 3.17 gateway routes.")
+
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.core._parse_jwt_subject", lambda token, claim: "alice"
+    )
+    authorizer = Mock()
+    authorizer.is_allowed.side_effect = [False, allowed]
+    context = AuthorizationRequest(
+        authorization_header="Bearer test-token",
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path="/gateway/typesafe/v1/systemone",
+        method="POST",
+        workspace="team-a",
+        json_body={"model": "endpoint-a"},
+    )
+    if allowed:
+        _authorize_request(context, authorizer=authorizer, config_values=KubernetesAuthConfig())
+    else:
+        with pytest.raises(MlflowException, match="Permission denied"):
+            _authorize_request(context, authorizer=authorizer, config_values=KubernetesAuthConfig())
+
+    assert authorizer.is_allowed.call_count == 2
+    named_call = authorizer.is_allowed.call_args_list[1]
+    assert named_call.args[1:] == (RESOURCE_GATEWAY_ENDPOINTS, "create", "team-a", "use")
+    assert named_call.kwargs == {"resource_name": "endpoint-a"}
+
+
+def test_mlflow_317_model_listing_requires_broad_list_permission(monkeypatch):
+    if not HAS_MLFLOW_3_17_AUTH_SURFACE:
+        pytest.skip("Installed MLflow version does not expose the 3.17 gateway routes.")
+
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.core._parse_jwt_subject", lambda token, claim: "alice"
+    )
+    authorizer = Mock()
+    authorizer.is_allowed.return_value = False
+    with pytest.raises(MlflowException, match="Permission denied"):
+        _authorize_request(
+            AuthorizationRequest(
+                authorization_header="Bearer test-token",
+                forwarded_access_token=None,
+                remote_user_header_value=None,
+                remote_groups_header_value=None,
+                path="/gateway/mlflow/v1/models",
+                method="GET",
+                workspace="team-a",
+            ),
+            authorizer=authorizer,
+            config_values=KubernetesAuthConfig(),
+        )
+
+    authorizer.is_allowed.assert_called_once()
+    assert authorizer.is_allowed.call_args.args[1:] == (
+        RESOURCE_GATEWAY_ENDPOINTS,
+        "list",
+        "team-a",
+        None,
+    )
 
 
 def test_mlflow_prefixed_custom_path_authorization_rules_are_registered():
@@ -4092,10 +4250,10 @@ def test_authorization_cache_does_not_drop_new_entries_during_cleanup():
             return None
 
     cache._lock = _InstrumentedLock()  # type: ignore[assignment]
-    cache._entries[key] = _CacheEntry(allowed=True, expires_at=time.time() - 10)
+    cache._entries[key] = (True, time.time() - 10)
 
     def _insert_new_entry():
-        cache._entries[key] = _CacheEntry(allowed=False, expires_at=time.time() + 100)
+        cache._entries[key] = (False, time.time() + 100)
 
     cache._lock.on_release_read = _insert_new_entry  # type: ignore[attr-defined]
 
@@ -4103,6 +4261,1588 @@ def test_authorization_cache_does_not_drop_new_entries_during_cleanup():
     assert cache.get(key) is None
     # New entry should remain available
     assert cache.get(key) is False
+
+
+def test_rules_review_cache_does_not_drop_new_entries_during_cleanup():
+    cache = _RulesReviewCache(ttl_seconds=0.1)
+    key = _RulesReviewCacheKey(
+        mode=AuthorizationMode.SELF_SUBJECT_ACCESS_REVIEW,
+        identity_hash="identity",
+        namespace="namespace",
+    )
+    expired_rules = (client.V1ResourceRule(api_groups=["group"], resources=["old"], verbs=["get"]),)
+    fresh_rules = (client.V1ResourceRule(api_groups=["group"], resources=["new"], verbs=["get"]),)
+
+    class _InstrumentedLock:
+        def __init__(self):
+            self.on_release_read = None
+
+        def acquire_read(self):
+            return None
+
+        def release_read(self):
+            if self.on_release_read:
+                callback = self.on_release_read
+                self.on_release_read = None
+                callback()
+
+        def acquire_write(self):
+            return None
+
+        def release_write(self):
+            return None
+
+    cache._lock = _InstrumentedLock()  # type: ignore[assignment]
+    cache._entries[key] = (expired_rules, time.time() - 10)
+
+    def _insert_new_entry():
+        cache._entries[key] = (fresh_rules, time.time() + 100)
+
+    cache._lock.on_release_read = _insert_new_entry  # type: ignore[attr-defined]
+
+    assert cache.get(key) is None
+    assert cache.get(key) == fresh_rules
+
+
+@pytest.mark.parametrize(
+    ("mode", "other_identity", "other_namespace"),
+    [
+        (AuthorizationMode.SELF_SUBJECT_ACCESS_REVIEW, _RequestIdentity(token="other"), "team-a"),
+        (AuthorizationMode.SELF_SUBJECT_ACCESS_REVIEW, _RequestIdentity(token="token"), "team-b"),
+        (
+            AuthorizationMode.SUBJECT_ACCESS_REVIEW,
+            _RequestIdentity(user="bob", groups=("a",)),
+            "team-a",
+        ),
+        (
+            AuthorizationMode.SUBJECT_ACCESS_REVIEW,
+            _RequestIdentity(user="alice", groups=("b",)),
+            "team-a",
+        ),
+        (
+            AuthorizationMode.SUBJECT_ACCESS_REVIEW,
+            _RequestIdentity(user="alice", groups=("a",)),
+            "team-b",
+        ),
+    ],
+)
+def test_discover_collection_scope_cache_isolates_callers_and_namespaces(
+    monkeypatch, mode, other_identity, other_namespace
+):
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.authorizer._load_kubernetes_configuration", Mock()
+    )
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.authorizer._create_api_client_for_subject_access_reviews",
+        Mock(),
+    )
+    authorizer = KubernetesAuthorizer(KubernetesAuthConfig(authorization_mode=mode))
+    reviews = Mock(
+        side_effect=[
+            client.V1SelfSubjectRulesReview(
+                spec=client.V1SelfSubjectRulesReviewSpec(namespace="team-a"),
+                status=client.V1SubjectRulesReviewStatus(
+                    incomplete=False,
+                    non_resource_rules=[],
+                    resource_rules=[
+                        client.V1ResourceRule(
+                            api_groups=[authorizer._group],
+                            resources=["experiments"],
+                            verbs=["get"],
+                            resource_names=[name],
+                        )
+                    ],
+                ),
+            )
+            for name in ("exp-a", "exp-b")
+        ]
+    )
+    monkeypatch.setattr(authorizer, "_submit_self_subject_rules_review", reviews)
+    monkeypatch.setattr(authorizer, "_submit_impersonated_subject_rules_review", reviews)
+    monkeypatch.setattr(
+        authorizer,
+        "is_allowed",
+        Mock(side_effect=lambda *args, **kwargs: kwargs.get("resource_name") is not None),
+    )
+    identity = _RequestIdentity(token="token", user="alice", groups=("a",))
+
+    for _ in range(2):
+        assert authorizer.discover_collection_scope(
+            identity, RESOURCE_EXPERIMENTS, "team-a"
+        ) == CollectionScope(names=("exp-a",))
+    assert authorizer.discover_collection_scope(
+        other_identity, RESOURCE_EXPERIMENTS, other_namespace
+    ) == CollectionScope(names=("exp-b",))
+    assert reviews.call_count == 2
+
+
+def test_rules_review_cache_expires_entries(monkeypatch):
+    now = 100.0
+    monkeypatch.setattr("mlflow_kubernetes_plugins.auth.authorizer.time.time", lambda: now)
+    cache = _RulesReviewCache(ttl_seconds=60)
+    key = _RulesReviewCacheKey(AuthorizationMode.SELF_SUBJECT_ACCESS_REVIEW, "identity", "team-a")
+    cache.set(key, ())
+
+    now = 159.0
+    assert cache.get(key) == ()
+    now = 160.0
+    assert cache.get(key) is None
+
+
+def test_discover_collection_scope_validates_named_grants(monkeypatch):
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.authorizer._load_kubernetes_configuration",
+        lambda: SimpleNamespace(),
+    )
+    authorizer = KubernetesAuthorizer(KubernetesAuthConfig())
+    authorizer._submit_self_subject_rules_review = Mock(  # type: ignore[method-assign]
+        return_value=SimpleNamespace(
+            status=SimpleNamespace(
+                evaluation_error=None,
+                resource_rules=[
+                    SimpleNamespace(
+                        api_groups=["mlflow.kubeflow.org"],
+                        resources=["experiments"],
+                        verbs=["get"],
+                        resource_names=[],
+                    ),
+                    SimpleNamespace(
+                        api_groups=[authorizer._group],
+                        resources=["experiments"],
+                        verbs=["get"],
+                        resource_names=["exp-a", "exp-b"],
+                    ),
+                ],
+            )
+        )
+    )
+    authorizer.is_allowed = Mock(  # type: ignore[method-assign]
+        side_effect=lambda *args, **kwargs: kwargs.get("resource_name") == "exp-a"
+    )
+
+    scope = authorizer.discover_collection_scope(
+        _RequestIdentity(token="token"), RESOURCE_EXPERIMENTS, "team-a"
+    )
+
+    assert scope == CollectionScope(names=("exp-a",))
+    assert authorizer.is_allowed.call_count == 3
+
+
+@pytest.mark.parametrize(
+    "mode", [AuthorizationMode.SELF_SUBJECT_ACCESS_REVIEW, AuthorizationMode.SUBJECT_ACCESS_REVIEW]
+)
+def test_discover_collection_scope_accepts_broad_get_without_discovery(monkeypatch, mode):
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.authorizer._load_kubernetes_configuration", Mock()
+    )
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.authorizer._create_api_client_for_subject_access_reviews",
+        Mock(),
+    )
+    authorizer = KubernetesAuthorizer(KubernetesAuthConfig(authorization_mode=mode))
+    identity = _RequestIdentity(token="token", user="alice", groups=("team-a", "team-b"))
+    review = Mock(return_value=True)
+    monkeypatch.setattr(authorizer, "_submit_self_subject_access_review", review)
+    monkeypatch.setattr(authorizer, "_submit_subject_access_review", review)
+    rules_review = Mock(side_effect=AssertionError("Broad get must not require SSRR"))
+    monkeypatch.setattr(authorizer, "_submit_self_subject_rules_review", rules_review)
+    monkeypatch.setattr(authorizer, "_submit_impersonated_subject_rules_review", rules_review)
+
+    for _ in range(2):
+        assert authorizer.discover_collection_scope(
+            identity, RESOURCE_EXPERIMENTS, "team-a", "use"
+        ) == CollectionScope(broad=True)
+    # The unscoped review uses the same identity, namespace, subresource, and cache.
+    if mode == AuthorizationMode.SELF_SUBJECT_ACCESS_REVIEW:
+        review.assert_called_once_with("token", RESOURCE_EXPERIMENTS, "get", "team-a", "use", None)
+    else:
+        review.assert_called_once_with(
+            "alice", ("team-a", "team-b"), RESOURCE_EXPERIMENTS, "get", "team-a", "use", None
+        )
+    rules_review.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "mode", [AuthorizationMode.SELF_SUBJECT_ACCESS_REVIEW, AuthorizationMode.SUBJECT_ACCESS_REVIEW]
+)
+@pytest.mark.parametrize("verbs", [["get"], ["*"], ["list"]])
+@pytest.mark.parametrize("names", [["*"], ["*", "exp-a"]])
+@pytest.mark.parametrize("star_allowed", [True, False])
+def test_discover_collection_scope_reviews_literal_star(
+    monkeypatch, mode, verbs, names, star_allowed
+):
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.authorizer._load_kubernetes_configuration", Mock()
+    )
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.authorizer._create_api_client_for_subject_access_reviews",
+        Mock(),
+    )
+    authorizer = KubernetesAuthorizer(KubernetesAuthConfig(authorization_mode=mode))
+    rules_review = Mock(
+        return_value=SimpleNamespace(
+            status=SimpleNamespace(
+                evaluation_error=None,
+                incomplete=False,
+                resource_rules=[
+                    SimpleNamespace(
+                        api_groups=[authorizer._group],
+                        resources=["experiments"],
+                        verbs=verbs,
+                        resource_names=names,
+                    )
+                ],
+            )
+        )
+    )
+    monkeypatch.setattr(authorizer, "_submit_self_subject_rules_review", rules_review)
+    monkeypatch.setattr(authorizer, "_submit_impersonated_subject_rules_review", rules_review)
+    authorizer.is_allowed = Mock(  # type: ignore[method-assign]
+        side_effect=lambda *args, **kwargs: (
+            kwargs.get("resource_name") == "exp-a"
+            or (kwargs.get("resource_name") == "*" and star_allowed)
+        )
+    )
+    identity = _RequestIdentity(token="token", user="alice", groups=("team-a",))
+    expected_names = (
+        tuple(name for name in names if name != "*" or star_allowed) if verbs != ["list"] else ()
+    )
+
+    assert authorizer.discover_collection_scope(
+        identity, RESOURCE_EXPERIMENTS, "team-a"
+    ) == CollectionScope(names=expected_names)
+    expected_calls = [call(identity, RESOURCE_EXPERIMENTS, "get", "team-a", None)]
+    if verbs != ["list"]:
+        expected_calls.extend(
+            call(identity, RESOURCE_EXPERIMENTS, "get", "team-a", None, resource_name=name)
+            for name in names
+        )
+    assert authorizer.is_allowed.call_args_list == expected_calls
+    rules_review.assert_called_once()
+
+
+@pytest.mark.parametrize("mode", list(AuthorizationMode))
+@pytest.mark.parametrize("star_allowed", [True, False])
+def test_discover_collection_scope_sends_literal_star_access_review(
+    monkeypatch, mode, star_allowed
+):
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.authorizer._load_kubernetes_configuration", Mock()
+    )
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.authorizer._create_api_client_for_subject_access_reviews",
+        Mock(),
+    )
+    authorizer = KubernetesAuthorizer(KubernetesAuthConfig(authorization_mode=mode))
+    monkeypatch.setattr(authorizer, "_build_api_client_with_token", Mock())
+    api = Mock()
+
+    def review(body):
+        attributes = body.spec.resource_attributes
+        assert (
+            attributes.group,
+            attributes.resource,
+            attributes.verb,
+            attributes.namespace,
+            attributes.subresource,
+        ) == (authorizer._group, "experiments", "get", "team-a", None)
+        if mode == AuthorizationMode.SUBJECT_ACCESS_REVIEW:
+            assert body.spec.user == "alice"
+            assert body.spec.groups == ["team-a", "team-b"]
+        return SimpleNamespace(
+            status=SimpleNamespace(
+                allowed=attributes.name == "exp-a" or (attributes.name == "*" and star_allowed)
+            )
+        )
+
+    api.create_self_subject_access_review.side_effect = review
+    api.create_subject_access_review.side_effect = review
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.authorizer.AuthorizationV1Api", lambda _: api
+    )
+    rules = Mock(
+        return_value=SimpleNamespace(
+            status=SimpleNamespace(
+                incomplete=False,
+                resource_rules=[
+                    SimpleNamespace(
+                        api_groups=[authorizer._group],
+                        resources=["experiments"],
+                        verbs=["get"],
+                        resource_names=["*", "exp-a"],
+                    )
+                ],
+            )
+        )
+    )
+    monkeypatch.setattr(authorizer, "_submit_self_subject_rules_review", rules)
+    monkeypatch.setattr(authorizer, "_submit_impersonated_subject_rules_review", rules)
+    identity = _RequestIdentity(token="token", user="alice", groups=("team-a", "team-b"))
+    for _ in range(2):
+        assert authorizer.discover_collection_scope(
+            identity, RESOURCE_EXPERIMENTS, "team-a"
+        ) == CollectionScope(names=("*", "exp-a") if star_allowed else ("exp-a",))
+        assert not authorizer.is_allowed(identity, RESOURCE_EXPERIMENTS, "get", "team-a")
+    submit = (
+        api.create_self_subject_access_review
+        if mode == AuthorizationMode.SELF_SUBJECT_ACCESS_REVIEW
+        else api.create_subject_access_review
+    )
+    assert [item.args[0].spec.resource_attributes.name for item in submit.call_args_list] == [
+        None,
+        "*",
+        "exp-a",
+    ]
+    rules.assert_called_once()
+    authorizer.close()
+
+
+@pytest.mark.parametrize(
+    "group,resource,verbs",
+    [
+        ("other.example.org", "experiments/use", ["get"]),
+        ("mlflow.kubeflow.org", "datasets/use", ["get"]),
+        ("mlflow.kubeflow.org", "experiments", ["get"]),
+        ("mlflow.kubeflow.org", "experiments/other", ["get"]),
+        ("mlflow.kubeflow.org", "experiments/use", ["update"]),
+        ("mlflow.kubeflow.org", "experiments/use", ["list"]),
+        ("*", "*", ["*"]),
+    ],
+)
+def test_discover_collection_scope_preserves_rule_field_isolation(
+    monkeypatch, group, resource, verbs
+):
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.authorizer._load_kubernetes_configuration", Mock()
+    )
+    authorizer = KubernetesAuthorizer(KubernetesAuthConfig())
+    monkeypatch.setattr(
+        authorizer,
+        "_submit_self_subject_rules_review",
+        Mock(
+            return_value=SimpleNamespace(
+                status=SimpleNamespace(
+                    incomplete=False,
+                    resource_rules=[
+                        SimpleNamespace(
+                            api_groups=[group],
+                            resources=[resource],
+                            verbs=verbs,
+                            resource_names=["*"],
+                        )
+                    ],
+                )
+            )
+        ),
+    )
+    authorizer.is_allowed = Mock(
+        side_effect=lambda *args, **kwargs: kwargs.get("resource_name") == "*"
+    )
+    identity = _RequestIdentity(token="token")
+
+    expected_names = ("*",) if group == "*" else ()
+    assert authorizer.discover_collection_scope(
+        identity, RESOURCE_EXPERIMENTS, "team-a", "use"
+    ) == CollectionScope(names=expected_names)
+    assert authorizer.is_allowed.call_args_list == [
+        call(identity, RESOURCE_EXPERIMENTS, "get", "team-a", "use"),
+        *[
+            call(identity, RESOURCE_EXPERIMENTS, "get", "team-a", "use", resource_name=name)
+            for name in expected_names
+        ],
+    ]
+
+
+@pytest.mark.parametrize(
+    "request_kwargs",
+    [{}, {"query_params": [("key", "value")], "_preload_content": False}],
+    ids=["current-client", "legacy-client"],
+)
+def test_impersonating_rest_client_preserves_multiple_groups(monkeypatch, request_kwargs):
+    from kubernetes import client
+    from kubernetes.client.rest import RESTClientObject
+
+    captured = {}
+
+    def request(_self, method, url, **kwargs):
+        captured.update(method=method, url=url, kwargs=kwargs)
+        return None
+
+    monkeypatch.setattr(RESTClientObject, "request", request)
+    rest_client = _ImpersonatingRESTClient(client.Configuration(), ("team-a", "team-b"))
+    headers = {"Impersonate-User": "alice"}
+    rest_client.request("POST", "/rules", headers=headers, **request_kwargs)
+
+    forwarded = captured["kwargs"]
+    forwarded_headers = forwarded.pop("headers")
+    assert forwarded_headers.getlist("Impersonate-Group") == ["team-a", "team-b"]
+    assert forwarded_headers["Impersonate-User"] == "alice"
+    assert headers == {"Impersonate-User": "alice"}
+    assert forwarded == request_kwargs
+
+
+def test_impersonated_rules_review_dispatch_preserves_and_isolates_identity(monkeypatch):
+    from urllib3 import HTTPResponse, PoolManager
+
+    configuration = client.Configuration()
+    configuration.host = "https://kubernetes.example"
+    base_client = client.ApiClient(configuration)
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.authorizer._create_api_client_for_subject_access_reviews",
+        lambda: base_client,
+    )
+    requests = []
+    closed_clients = []
+    original_close = client.ApiClient.close
+
+    def request(_self, method, url, **kwargs):
+        requests.append((method, url, kwargs))
+        return HTTPResponse(
+            status=201,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps(
+                {
+                    "spec": {"namespace": "team-a"},
+                    "status": {"incomplete": False, "resourceRules": [], "nonResourceRules": []},
+                }
+            ).encode(),
+        )
+
+    def close(api_client):
+        closed_clients.append(api_client)
+        original_close(api_client)
+
+    monkeypatch.setattr(PoolManager, "request", request)
+    monkeypatch.setattr(client.ApiClient, "close", close)
+    with KubernetesAuthorizer(
+        KubernetesAuthConfig(authorization_mode=AuthorizationMode.SUBJECT_ACCESS_REVIEW)
+    ) as authorizer:
+        for user, groups in (("alice", ("team-a", "team-b")), ("bob", ())):
+            review = authorizer._submit_impersonated_subject_rules_review(user, groups, "team-a")
+            assert review.status.incomplete is False
+            method, url, kwargs = requests[-1]
+            assert method == "POST"
+            assert url == (
+                "https://kubernetes.example/apis/authorization.k8s.io/v1/selfsubjectrulesreviews"
+            )
+            assert json.loads(kwargs["body"])["spec"] == {"namespace": "team-a"}
+            assert kwargs["headers"]["Impersonate-User"] == user
+            assert kwargs["headers"].getlist("Impersonate-Group") == list(groups)
+
+        assert len(requests) == 2
+        assert len(closed_clients) == 2
+        assert closed_clients[0] is not closed_clients[1]
+        assert all(api_client is not base_client for api_client in closed_clients)
+        assert "Impersonate-User" not in base_client.default_headers
+        assert "Impersonate-Group" not in base_client.default_headers
+
+
+def test_discover_collection_scope_in_sar_mode_uses_forwarded_identity(monkeypatch):
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.authorizer._create_api_client_for_subject_access_reviews",
+        lambda: Mock(configuration=Mock()),
+    )
+    authorizer = KubernetesAuthorizer(
+        KubernetesAuthConfig(
+            authorization_mode=AuthorizationMode.SUBJECT_ACCESS_REVIEW,
+        )
+    )
+    authorizer._submit_impersonated_subject_rules_review = Mock(  # type: ignore[method-assign]
+        return_value=SimpleNamespace(
+            status=SimpleNamespace(
+                evaluation_error=None,
+                incomplete=False,
+                resource_rules=[
+                    SimpleNamespace(
+                        api_groups=[authorizer._group],
+                        resources=["experiments"],
+                        verbs=["get"],
+                        resource_names=["exp-a"],
+                    )
+                ],
+            )
+        )
+    )
+    authorizer.is_allowed = Mock(  # type: ignore[method-assign]
+        side_effect=lambda *args, **kwargs: kwargs.get("resource_name") is not None
+    )
+    identity = _RequestIdentity(user="alice", groups=("team-a", "team-b"))
+
+    assert authorizer.discover_collection_scope(
+        identity, RESOURCE_EXPERIMENTS, "team-a"
+    ) == CollectionScope(names=("exp-a",))
+    authorizer._submit_impersonated_subject_rules_review.assert_called_once_with(
+        "alice", ("team-a", "team-b"), "team-a"
+    )
+    assert authorizer.is_allowed.call_args_list == [
+        call(identity, RESOURCE_EXPERIMENTS, "get", "team-a", None),
+        call(identity, RESOURCE_EXPERIMENTS, "get", "team-a", None, resource_name="exp-a"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("mode", "review_method", "expected_message"),
+    [
+        (
+            AuthorizationMode.SUBJECT_ACCESS_REVIEW,
+            "_submit_impersonated_subject_rules_review",
+            "Failed to discover collection permissions in trusted-proxy mode. "
+            "See server logs for details. For impersonation-related failures, "
+            "verify the Kubernetes version, feature configuration, and RBAC "
+            "permissions described in the trusted-proxy requirements "
+            "(docs/kubernetes-rbac.md#trusted-proxy-mode).",
+        ),
+        (
+            AuthorizationMode.SELF_SUBJECT_ACCESS_REVIEW,
+            "_submit_self_subject_rules_review",
+            "Failed to discover Kubernetes collection permissions in "
+            "SelfSubjectAccessReview mode. See server logs for details.",
+        ),
+    ],
+)
+def test_discover_collection_scope_logs_api_error(
+    monkeypatch, caplog, mode, review_method, expected_message
+):
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.authorizer._load_kubernetes_configuration", Mock()
+    )
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.authorizer._create_api_client_for_subject_access_reviews",
+        Mock(),
+    )
+    error = client.exceptions.ApiException(status=403, reason="Forbidden")
+    error.body = "Kubernetes rules review failure details"
+    with KubernetesAuthorizer(KubernetesAuthConfig(authorization_mode=mode)) as authorizer:
+        monkeypatch.setattr(authorizer, "is_allowed", Mock(return_value=False))
+        monkeypatch.setattr(authorizer, review_method, Mock(side_effect=error))
+
+        with pytest.raises(MlflowException) as exc_info:
+            authorizer.discover_collection_scope(
+                _RequestIdentity(token="token", user="alice", groups=("team-a",)),
+                RESOURCE_EXPERIMENTS,
+                "team-a",
+            )
+
+    assert exc_info.value.message == expected_message
+    assert exc_info.value.error_code == "PERMISSION_DENIED"
+    assert exc_info.value.__cause__ is error
+    assert error.body not in exc_info.value.message
+    record = next(
+        record
+        for record in caplog.records
+        if record.name == "mlflow_kubernetes_plugins.auth.authorizer"
+    )
+    assert record.levelname == "ERROR"
+    assert record.getMessage() == expected_message
+    assert record.exc_info[1] is error
+    assert "403" in caplog.text
+    assert "Forbidden" in caplog.text
+    assert error.body in caplog.text
+
+
+def test_discover_collection_scope_rejects_incomplete_rules(monkeypatch):
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.authorizer._load_kubernetes_configuration",
+        lambda: SimpleNamespace(),
+    )
+    authorizer = KubernetesAuthorizer(KubernetesAuthConfig())
+    authorizer._submit_self_subject_rules_review = Mock(  # type: ignore[method-assign]
+        return_value=SimpleNamespace(
+            status=SimpleNamespace(evaluation_error=None, incomplete=True, resource_rules=[])
+        )
+    )
+
+    authorizer.is_allowed = Mock(return_value=False)  # type: ignore[method-assign]
+
+    with pytest.raises(MlflowException, match="could not be evaluated"):
+        authorizer.discover_collection_scope(
+            _RequestIdentity(token="token"), RESOURCE_EXPERIMENTS, "team-a"
+        )
+
+
+def test_discover_collection_scope_reuses_complete_rules_per_caller_and_namespace(monkeypatch):
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.authorizer._load_kubernetes_configuration",
+        lambda: SimpleNamespace(),
+    )
+    authorizer = KubernetesAuthorizer(KubernetesAuthConfig(cache_ttl_seconds=60))
+    authorizer._submit_self_subject_rules_review = Mock(  # type: ignore[method-assign]
+        return_value=SimpleNamespace(
+            status=SimpleNamespace(
+                evaluation_error=None,
+                incomplete=False,
+                resource_rules=[
+                    SimpleNamespace(
+                        api_groups=[authorizer._group],
+                        resources=["experiments"],
+                        verbs=["get"],
+                        resource_names=["exp-a"],
+                    ),
+                    SimpleNamespace(
+                        api_groups=[authorizer._group],
+                        resources=["datasets"],
+                        verbs=["get"],
+                        resource_names=["dataset-a"],
+                    ),
+                ],
+            )
+        )
+    )
+    authorizer.is_allowed = Mock(  # type: ignore[method-assign]
+        side_effect=lambda *args, **kwargs: kwargs.get("resource_name") is not None
+    )
+    identity = _RequestIdentity(token="token")
+
+    assert authorizer.discover_collection_scope(
+        identity, RESOURCE_EXPERIMENTS, "team-a"
+    ) == CollectionScope(names=("exp-a",))
+    assert authorizer.discover_collection_scope(
+        identity, RESOURCE_DATASETS, "team-a"
+    ) == CollectionScope(names=("dataset-a",))
+    authorizer._submit_self_subject_rules_review.assert_called_once_with("token", "team-a")
+    assert authorizer.is_allowed.call_count == 4
+
+
+def test_authorize_search_traces_scopes_request_before_response(monkeypatch):
+    assert (
+        REQUEST_AUTHORIZATION_RULES[SearchTraces].collection_policy
+        == COLLECTION_POLICY_REQUEST_AUTHORIZED_EXPERIMENT_IDS
+    )
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.compiler._find_authorization_rules",
+        lambda path, method, **kwargs: [REQUEST_AUTHORIZATION_RULES[SearchTraces]],
+    )
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.collection_filters.resolve_experiment_ids_from_names",
+        lambda names: ("1",),
+    )
+    authorizer = Mock()
+    authorizer.is_allowed.return_value = False
+    authorizer.discover_collection_scope.return_value = CollectionScope(names=("exp-a",))
+    context = AuthorizationRequest(
+        authorization_header="Bearer token",
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path="/api/2.0/mlflow/traces/search",
+        method="GET",
+        workspace="team-a",
+        query_params={"experiment_ids": ["1", "2"]},
+    )
+
+    result = _authorize_request(
+        context, authorizer=authorizer, config_values=KubernetesAuthConfig()
+    )
+    assert result.request_context.query_params["experiment_ids"] == ["1"]
+
+
+def test_authorize_search_traces_denies_without_named_scope(monkeypatch):
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.compiler._find_authorization_rules",
+        lambda path, method, **kwargs: [REQUEST_AUTHORIZATION_RULES[SearchTraces]],
+    )
+    authorizer = Mock()
+    authorizer.is_allowed.return_value = False
+    authorizer.discover_collection_scope.return_value = CollectionScope()
+    context = AuthorizationRequest(
+        authorization_header="Bearer token",
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path="/api/2.0/mlflow/traces/search",
+        method="GET",
+        workspace="team-a",
+    )
+
+    with pytest.raises(MlflowException, match="Permission denied"):
+        _authorize_request(context, authorizer=authorizer, config_values=KubernetesAuthConfig())
+
+
+@pytest.mark.parametrize(
+    ("body_ids", "query_ids", "expected"),
+    [
+        (["1", "2"], ["2"], ["2"]),
+        (["1"], ["2"], None),
+        ([], ["1"], None),
+    ],
+)
+def test_search_traces_scope_intersects_body_and_query(monkeypatch, body_ids, query_ids, expected):
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.collection_filters.resolve_experiment_ids_from_names",
+        lambda names: ("1", "2"),
+    )
+    authorizer = Mock()
+    authorizer.discover_collection_scope.return_value = CollectionScope(names=("a", "b"))
+    context = AuthorizationRequest(
+        authorization_header=None,
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path="/api/2.0/mlflow/traces/search",
+        method="GET",
+        workspace="team-a",
+        json_body={"experimentIds": body_ids},
+        query_params={"experiment_ids": query_ids},
+    )
+
+    updated, applied = apply_request_collection_filter(
+        context,
+        COLLECTION_POLICY_REQUEST_AUTHORIZED_EXPERIMENT_IDS,
+        authorizer=authorizer,
+        identity=_RequestIdentity(token="token"),
+        workspace_name="team-a",
+    )
+
+    assert applied is (expected is not None)
+    if expected is not None:
+        assert updated.json_body == {"experiment_ids": expected}
+        assert updated.query_params == {"experiment_ids": expected}
+    else:
+        assert updated is context
+
+
+def test_resolve_experiment_ids_from_names_uses_exact_store_lookup(
+    monkeypatch,
+):
+    experiments = {
+        "exp-a": SimpleNamespace(name="exp-a", experiment_id="1"),
+        "exp-b": None,
+    }
+    store = SimpleNamespace(get_experiment_by_name=Mock(side_effect=experiments.get))
+    monkeypatch.setattr(resource_names_mod, "_get_tracking_store", lambda: store)
+
+    assert resolve_experiment_ids_from_names(("exp-a", "exp-b")) == ("1",)
+    assert [call.args[0] for call in store.get_experiment_by_name.call_args_list] == [
+        "exp-a",
+        "exp-b",
+    ]
+    assert resolve_experiment_ids_from_names(("exp-a", "exp-b", "exp-a")) == ("1",)
+    # Successful lookups are reused; missing names are looked up again.
+    assert store.get_experiment_by_name.call_count == 3
+
+
+def test_search_experiments_single_name_scopes_before_response():
+    assert (
+        REQUEST_AUTHORIZATION_RULES[SearchExperiments].collection_policy
+        == COLLECTION_POLICY_REQUEST_SEARCH_EXPERIMENTS
+    )
+    authorizer = Mock()
+    authorizer.discover_collection_scope.return_value = CollectionScope(names=("exp-a",))
+    context = AuthorizationRequest(
+        authorization_header=None,
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path="/api/2.0/mlflow/experiments/search",
+        method="GET",
+        workspace="team-a",
+        query_params={"filter": "name ILIKE 'exp%'", "page_token": "page-2"},
+    )
+
+    updated, applied = apply_request_collection_filter(
+        context,
+        COLLECTION_POLICY_REQUEST_SEARCH_EXPERIMENTS,
+        authorizer=authorizer,
+        identity=_RequestIdentity(token="token"),
+        workspace_name="team-a",
+    )
+
+    assert applied is True
+    assert updated.query_params == {
+        "filter": "name ILIKE 'exp%' AND name = 'exp-a'",
+        "page_token": "page-2",
+    }
+
+
+def test_search_experiments_denies_unparseable_constructed_filter(monkeypatch):
+    from mlflow.utils.search_utils import SearchExperimentsUtils
+
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.collection_filters.resolve_experiment_ids_from_names",
+        lambda names: ("1", "2"),
+    )
+    monkeypatch.setattr(
+        SearchExperimentsUtils,
+        "parse_search_filter",
+        Mock(side_effect=MlflowException("Invalid authorization filter")),
+    )
+    authorizer = Mock()
+    authorizer.discover_collection_scope.return_value = CollectionScope(names=("a", "b"))
+    context = AuthorizationRequest(
+        authorization_header=None,
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path="/api/2.0/mlflow/experiments/search",
+        method="GET",
+        workspace="team-a",
+    )
+
+    updated, applied = apply_request_collection_filter(
+        context,
+        COLLECTION_POLICY_REQUEST_SEARCH_EXPERIMENTS,
+        authorizer=authorizer,
+        identity=_RequestIdentity(token="token"),
+        workspace_name="team-a",
+    )
+
+    assert applied is False
+    assert updated is context
+
+
+def test_search_experiments_multiple_names_use_id_in(monkeypatch):
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.collection_filters.resolve_experiment_ids_from_names",
+        lambda names: ("2", "1"),
+    )
+    authorizer = Mock()
+    authorizer.discover_collection_scope.return_value = CollectionScope(names=("a", "b"))
+    context = AuthorizationRequest(
+        authorization_header=None,
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path="/api/2.0/mlflow/experiments/search",
+        method="POST",
+        workspace="team-a",
+        json_body={"filter": "name ILIKE 'exp%'", "max_results": 10},
+        query_params={"filter": "creation_time > 100"},
+    )
+
+    updated, applied = apply_request_collection_filter(
+        context,
+        COLLECTION_POLICY_REQUEST_SEARCH_EXPERIMENTS,
+        authorizer=authorizer,
+        identity=_RequestIdentity(token="token"),
+        workspace_name="team-a",
+    )
+
+    assert applied is True
+    assert updated.json_body == {
+        "filter": ("name ILIKE 'exp%' AND creation_time > 100 AND experiment_id IN ('1', '2')"),
+        "max_results": 10,
+    }
+
+
+@pytest.mark.parametrize("caller_filter", ["name = 'a' OR name = 'b'", "name = 'a';"])
+def test_search_experiments_rejects_non_flat_caller_filter(caller_filter):
+    authorizer = Mock()
+    authorizer.discover_collection_scope.return_value = CollectionScope(names=("a",))
+    context = AuthorizationRequest(
+        authorization_header=None,
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path="/api/2.0/mlflow/experiments/search",
+        method="GET",
+        workspace="team-a",
+        query_params={"filter": caller_filter},
+    )
+
+    _, applied = apply_request_collection_filter(
+        context,
+        COLLECTION_POLICY_REQUEST_SEARCH_EXPERIMENTS,
+        authorizer=authorizer,
+        identity=_RequestIdentity(token="token"),
+        workspace_name="team-a",
+    )
+    assert applied is False
+
+
+@pytest.mark.parametrize(
+    ("policy", "path"),
+    [
+        (
+            COLLECTION_POLICY_REQUEST_SEARCH_REGISTERED_MODELS,
+            "/api/2.0/mlflow/registered-models/search",
+        ),
+        (
+            COLLECTION_POLICY_REQUEST_SEARCH_MODEL_VERSIONS,
+            "/api/2.0/mlflow/model-versions/search",
+        ),
+    ],
+)
+def test_model_search_single_name_scopes_query(policy, path):
+    authorizer = Mock()
+    authorizer.discover_collection_scope.return_value = CollectionScope(names=("model-a",))
+    context = AuthorizationRequest(
+        authorization_header=None,
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path=path,
+        method="GET",
+        workspace="team-a",
+        query_params={"filter": "name ILIKE 'model%'", "page_token": "page-2"},
+    )
+
+    updated, applied = apply_request_collection_filter(
+        context,
+        policy,
+        authorizer=authorizer,
+        identity=_RequestIdentity(token="token"),
+        workspace_name="team-a",
+    )
+
+    assert applied is True
+    assert updated.query_params == {
+        "filter": "name ILIKE 'model%' AND name = 'model-a'",
+        "page_token": "page-2",
+    }
+    authorizer.discover_collection_scope.assert_called_once_with(
+        _RequestIdentity(token="token"), RESOURCE_REGISTERED_MODELS, "team-a"
+    )
+
+
+def test_model_search_rules_scope_named_grants():
+    assert (
+        REQUEST_AUTHORIZATION_RULES[SearchRegisteredModels].collection_policy
+        == COLLECTION_POLICY_REQUEST_SEARCH_REGISTERED_MODELS
+    )
+    for prefix in ("/api", "/ajax-api"):
+        rule = PATH_AUTHORIZATION_RULES[(f"{prefix}/2.0/mlflow/model-versions/search", "GET")]
+        assert rule.collection_policy == COLLECTION_POLICY_REQUEST_SEARCH_MODEL_VERSIONS
+
+
+def test_model_search_multiple_names_fail_closed_on_old_parser(monkeypatch):
+    from mlflow.utils.search_utils import SearchModelUtils
+
+    monkeypatch.setattr(
+        SearchModelUtils,
+        "parse_search_filter",
+        Mock(side_effect=MlflowException("IN is unsupported")),
+    )
+    authorizer = Mock()
+    authorizer.discover_collection_scope.return_value = CollectionScope(names=("a", "b"))
+    context = AuthorizationRequest(
+        authorization_header=None,
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path="/api/2.0/mlflow/registered-models/search",
+        method="GET",
+        workspace="team-a",
+    )
+
+    updated, applied = apply_request_collection_filter(
+        context,
+        COLLECTION_POLICY_REQUEST_SEARCH_REGISTERED_MODELS,
+        authorizer=authorizer,
+        identity=_RequestIdentity(token="token"),
+        workspace_name="team-a",
+    )
+
+    assert applied is False
+    assert updated is context
+
+
+@pytest.mark.parametrize(
+    ("policy", "parser_name"),
+    [
+        (COLLECTION_POLICY_REQUEST_SEARCH_REGISTERED_MODELS, "SearchModelUtils"),
+        (COLLECTION_POLICY_REQUEST_SEARCH_MODEL_VERSIONS, "SearchModelVersionUtils"),
+    ],
+)
+def test_model_search_multiple_names_emit_name_in_on_capable_mlflow(
+    monkeypatch, policy, parser_name
+):
+    from mlflow.utils import search_utils
+
+    parser = getattr(search_utils, parser_name)
+    monkeypatch.setattr(
+        parser,
+        "parse_search_filter",
+        lambda filter_string: [
+            {
+                "type": "attribute",
+                "key": "name",
+                "comparator": "IN",
+                "value": ("a", "b"),
+            }
+        ],
+    )
+    authorizer = Mock()
+    authorizer.discover_collection_scope.return_value = CollectionScope(names=("a", "b"))
+    context = AuthorizationRequest(
+        authorization_header=None,
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path="/api/2.0/mlflow/registered-models/search",
+        method="GET",
+        workspace="team-a",
+    )
+
+    updated, applied = apply_request_collection_filter(
+        context,
+        policy,
+        authorizer=authorizer,
+        identity=_RequestIdentity(token="token"),
+        workspace_name="team-a",
+    )
+
+    assert applied is True
+    assert updated.query_params["filter"] == "name IN ('a', 'b')"
+
+
+@pytest.mark.parametrize(
+    ("policy", "method", "body", "query", "expected_body", "expected_query"),
+    [
+        (
+            COLLECTION_POLICY_REQUEST_BATCH_GET_TRACES,
+            "GET",
+            None,
+            {"trace_ids": ["trace-a"], "experiment_ids": ["1", "2"]},
+            None,
+            {"trace_ids": ["trace-a"], "experiment_ids": ["1"]},
+        ),
+        (
+            COLLECTION_POLICY_REQUEST_BATCH_GET_TRACE_INFOS,
+            "POST",
+            {"trace_ids": ["trace-a"], "experiment_ids": ["1", "2"]},
+            {},
+            {"trace_ids": ["trace-a"], "experiment_ids": ["1"]},
+            {},
+        ),
+    ],
+)
+def test_batch_trace_requests_scope_before_storage(
+    monkeypatch, policy, method, body, query, expected_body, expected_query
+):
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.collection_filters.resolve_experiment_ids_from_names",
+        lambda names: ("1",),
+    )
+    authorizer = Mock()
+    authorizer.discover_collection_scope.return_value = CollectionScope(names=("exp-a",))
+    context = AuthorizationRequest(
+        authorization_header=None,
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path="/api/3.0/mlflow/traces/batchGet",
+        method=method,
+        workspace="team-a",
+        json_body=body,
+        query_params=query,
+    )
+
+    updated, applied = apply_request_collection_filter(
+        context,
+        policy,
+        authorizer=authorizer,
+        identity=_RequestIdentity(token="token"),
+        workspace_name="team-a",
+    )
+
+    assert applied is True
+    assert updated.json_body == expected_body
+    assert updated.query_params == expected_query
+
+
+def test_list_scorers_rule_supports_named_scope():
+    if not HAS_MLFLOW_3_13_AUTH_SURFACE:
+        pytest.skip("Installed MLflow version does not expose the 3.13 scorer-list behavior.")
+
+    rule = REQUEST_AUTHORIZATION_RULES[ListScorers]
+    assert rule.verb == "get"
+    assert rule.collection_policy == COLLECTION_POLICY_REQUEST_LIST_SCORERS
+
+
+@pytest.mark.parametrize("prefix", ["/api", "/ajax-api"])
+@pytest.mark.parametrize(
+    "query", [{}, {"experiment_id": "1"}, {"experiment_ids": "1"}, {"experiment_ids": ["1", "2"]}]
+)
+def test_list_scorers_broad_get_permission_skips_scope_discovery(prefix, query, compile_auth_rules):
+    path = f"{prefix}/3.0/mlflow/scorers/list"
+    compile_auth_rules([(path, ListScorers, ["GET"])])
+    authorizer = Mock()
+    authorizer.is_allowed.side_effect = lambda identity, resource, verb, namespace, subresource: (
+        resource == RESOURCE_EXPERIMENTS and verb == "get"
+    )
+    authorizer.discover_collection_scope.side_effect = AssertionError(
+        "Broad get access must not require scope discovery."
+    )
+    context = AuthorizationRequest(
+        authorization_header="Bearer scorer-token",
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path=path,
+        method="GET",
+        workspace="team-a",
+        query_params=query,
+    )
+
+    result = _authorize_request(
+        context, authorizer=authorizer, config_values=KubernetesAuthConfig()
+    )
+
+    assert result.request_context.query_params == query
+    authorizer.is_allowed.assert_called_once_with(
+        result.identity, RESOURCE_EXPERIMENTS, "get", "team-a", None
+    )
+    authorizer.discover_collection_scope.assert_not_called()
+
+
+@pytest.mark.parametrize("prefix", ["/api", "/ajax-api"])
+@pytest.mark.parametrize(
+    ("names", "requested_ids", "expected_ids"),
+    [
+        (("exp-a",), None, ["1"]),
+        (("exp-a",), ["1", "2"], ["1"]),
+        (("exp-a",), ["2"], None),
+        ((), None, None),
+    ],
+)
+def test_list_scorers_without_broad_get_enforces_scope(
+    monkeypatch, compile_auth_rules, prefix, names, requested_ids, expected_ids
+):
+    path = f"{prefix}/3.0/mlflow/scorers/list"
+    compile_auth_rules([(path, ListScorers, ["GET"])])
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.collection_filters.resolve_experiment_ids_from_names",
+        lambda names: ("1",),
+    )
+    authorizer = Mock()
+    authorizer.is_allowed.return_value = False
+    authorizer.discover_collection_scope.return_value = CollectionScope(names=names)
+    context = AuthorizationRequest(
+        authorization_header="Bearer scorer-token",
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path=path,
+        method="GET",
+        workspace="team-a",
+        query_params={} if requested_ids is None else {"experiment_ids": requested_ids},
+    )
+
+    if expected_ids is None:
+        with pytest.raises(MlflowException) as exc:
+            _authorize_request(context, authorizer=authorizer, config_values=KubernetesAuthConfig())
+        assert exc.value.error_code == "PERMISSION_DENIED"
+    else:
+        result = _authorize_request(
+            context, authorizer=authorizer, config_values=KubernetesAuthConfig()
+        )
+        assert result.request_context.query_params == {"experiment_ids": expected_ids}
+
+
+def test_list_scorers_single_experiment_uses_named_get(monkeypatch):
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.collection_filters._resolve_experiment_name_from_experiment_id",
+        lambda experiment_id: "exp-a",
+    )
+    authorizer = Mock()
+    authorizer.is_allowed.side_effect = lambda *args, **kwargs: (
+        kwargs.get("resource_name") == "exp-a" and args[2] == "get"
+    )
+    context = AuthorizationRequest(
+        authorization_header=None,
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path="/api/3.0/mlflow/scorers/list",
+        method="GET",
+        workspace="team-a",
+        query_params={"experiment_id": "1"},
+    )
+
+    updated, applied = apply_request_collection_filter(
+        context,
+        COLLECTION_POLICY_REQUEST_LIST_SCORERS,
+        authorizer=authorizer,
+        identity=_RequestIdentity(token="token"),
+        workspace_name="team-a",
+    )
+
+    assert applied is True
+    assert updated is context
+    authorizer.discover_collection_scope.assert_not_called()
+    assert authorizer.is_allowed.call_args.kwargs == {"resource_name": "exp-a"}
+
+
+def test_list_scorers_does_not_authorize_camel_case_experiment_id(monkeypatch):
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.collection_filters.resolve_experiment_ids_from_names",
+        lambda names: ("1", "2"),
+    )
+    authorizer = Mock()
+    authorizer.discover_collection_scope.return_value = CollectionScope(names=("exp-a", "exp-b"))
+    context = AuthorizationRequest(
+        authorization_header=None,
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path="/api/3.0/mlflow/scorers/list",
+        method="GET",
+        workspace="team-a",
+        query_params={"experimentId": "1"},
+    )
+
+    updated, applied = apply_request_collection_filter(
+        context,
+        COLLECTION_POLICY_REQUEST_LIST_SCORERS,
+        authorizer=authorizer,
+        identity=_RequestIdentity(token="token"),
+        workspace_name="team-a",
+    )
+
+    assert applied is True
+    assert updated.query_params == {"experimentId": "1", "experiment_ids": ["1", "2"]}
+    authorizer.is_allowed.assert_not_called()
+    authorizer.discover_collection_scope.assert_called_once()
+
+
+def test_list_scorers_does_not_treat_camel_case_experiment_ids_as_a_query_scope(monkeypatch):
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.collection_filters.resolve_experiment_ids_from_names",
+        lambda names: ("1", "2"),
+    )
+    authorizer = Mock()
+    authorizer.discover_collection_scope.return_value = CollectionScope(names=("exp-a", "exp-b"))
+    context = AuthorizationRequest(
+        authorization_header=None,
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path="/api/3.0/mlflow/scorers/list",
+        method="GET",
+        workspace="team-a",
+        query_params={"experimentIds": ["1"]},
+    )
+
+    updated, applied = apply_request_collection_filter(
+        context,
+        COLLECTION_POLICY_REQUEST_LIST_SCORERS,
+        authorizer=authorizer,
+        identity=_RequestIdentity(token="token"),
+        workspace_name="team-a",
+    )
+
+    assert applied is True
+    assert updated.query_params == {"experimentIds": ["1"], "experiment_ids": ["1", "2"]}
+
+
+def test_list_scorers_cross_experiment_injects_ids(monkeypatch):
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.collection_filters.resolve_experiment_ids_from_names",
+        lambda names: ("1", "2"),
+    )
+    authorizer = Mock()
+    authorizer.discover_collection_scope.return_value = CollectionScope(names=("exp-a", "exp-b"))
+    context = AuthorizationRequest(
+        authorization_header=None,
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path="/api/3.0/mlflow/scorers/list",
+        method="GET",
+        workspace="team-a",
+        query_params={"experiment_ids": ["2", "3"]},
+    )
+
+    updated, applied = apply_request_collection_filter(
+        context,
+        COLLECTION_POLICY_REQUEST_LIST_SCORERS,
+        authorizer=authorizer,
+        identity=_RequestIdentity(token="token"),
+        workspace_name="team-a",
+    )
+
+    assert applied is True
+    assert updated.query_params == {"experiment_ids": ["2"]}
+
+
+def test_list_scorers_rejects_mixed_experiment_selectors():
+    authorizer = Mock()
+    context = AuthorizationRequest(
+        authorization_header=None,
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path="/api/3.0/mlflow/scorers/list",
+        method="GET",
+        workspace="team-a",
+        query_params={"experiment_id": "1", "experiment_ids": ["2"]},
+    )
+
+    updated, applied = apply_request_collection_filter(
+        context,
+        COLLECTION_POLICY_REQUEST_LIST_SCORERS,
+        authorizer=authorizer,
+        identity=_RequestIdentity(token="token"),
+        workspace_name="team-a",
+    )
+    assert applied is False
+    assert updated is context
+    authorizer.discover_collection_scope.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_search_evaluation_datasets_scopes_by_dataset_name(method):
+    assert (
+        REQUEST_AUTHORIZATION_RULES[SearchEvaluationDatasets].collection_policy
+        == COLLECTION_POLICY_REQUEST_SEARCH_DATASETS
+    )
+    authorizer = Mock()
+    authorizer.discover_collection_scope.return_value = CollectionScope(names=("dataset-a",))
+    context = AuthorizationRequest(
+        authorization_header=None,
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path="/api/3.0/mlflow/datasets/search",
+        method=method,
+        workspace="team-a",
+        json_body={"filter_string": "created_by = 'user-a'", "experiment_ids": ["1"]}
+        if method == "POST"
+        else None,
+        query_params={"filter_string": "created_by = 'user-a'", "experiment_ids": ["1"]}
+        if method == "GET"
+        else {},
+    )
+
+    updated, applied = apply_request_collection_filter(
+        context,
+        COLLECTION_POLICY_REQUEST_SEARCH_DATASETS,
+        authorizer=authorizer,
+        identity=_RequestIdentity(token="token"),
+        workspace_name="team-a",
+    )
+
+    assert applied is True
+    params = updated.json_body if method == "POST" else updated.query_params
+    assert params == {
+        "filter_string": "created_by = 'user-a' AND name = 'dataset-a'",
+        "experiment_ids": ["1"],
+    }
+    authorizer.discover_collection_scope.assert_called_once_with(
+        _RequestIdentity(token="token"), RESOURCE_DATASETS, "team-a"
+    )
+
+
+def test_search_evaluation_datasets_denies_unparseable_constructed_filter(monkeypatch):
+    from mlflow.utils.search_utils import SearchEvaluationDatasetsUtils
+
+    monkeypatch.setattr(
+        SearchEvaluationDatasetsUtils,
+        "parse_search_filter",
+        Mock(side_effect=MlflowException("Invalid authorization filter")),
+    )
+    authorizer = Mock()
+    authorizer.discover_collection_scope.return_value = CollectionScope(
+        names=("dataset-a", "dataset-b")
+    )
+    context = AuthorizationRequest(
+        authorization_header=None,
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path="/api/3.0/mlflow/datasets/search",
+        method="GET",
+        workspace="team-a",
+    )
+
+    updated, applied = apply_request_collection_filter(
+        context,
+        COLLECTION_POLICY_REQUEST_SEARCH_DATASETS,
+        authorizer=authorizer,
+        identity=_RequestIdentity(token="token"),
+        workspace_name="team-a",
+    )
+    assert applied is False
+    assert updated is context
+
+
+@pytest.mark.parametrize(
+    ("policy", "parser_name"),
+    [
+        (COLLECTION_POLICY_REQUEST_SEARCH_EXPERIMENTS, "SearchExperimentsUtils"),
+        (COLLECTION_POLICY_REQUEST_SEARCH_DATASETS, "SearchEvaluationDatasetsUtils"),
+    ],
+)
+def test_collection_search_denies_mismatched_constructed_scope(monkeypatch, policy, parser_name):
+    from mlflow.utils import search_utils
+
+    monkeypatch.setattr(
+        getattr(search_utils, parser_name),
+        "parse_search_filter",
+        lambda filter_string: [
+            {"type": "attribute", "key": "name", "comparator": "=", "value": "forbidden"}
+        ],
+    )
+    authorizer = Mock()
+    authorizer.discover_collection_scope.return_value = CollectionScope(names=("allowed",))
+    context = AuthorizationRequest(
+        authorization_header=None,
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path="/api/3.0/mlflow/datasets/search"
+        if policy == COLLECTION_POLICY_REQUEST_SEARCH_DATASETS
+        else "/api/2.0/mlflow/experiments/search",
+        method="GET",
+        workspace="team-a",
+    )
+
+    updated, applied = apply_request_collection_filter(
+        context,
+        policy,
+        authorizer=authorizer,
+        identity=_RequestIdentity(token="token"),
+        workspace_name="team-a",
+    )
+
+    assert applied is False
+    assert updated is context
+
+
+def test_search_evaluation_datasets_multiple_names_emit_name_in():
+    authorizer = Mock()
+    authorizer.discover_collection_scope.return_value = CollectionScope(
+        names=("dataset-a", "dataset-b")
+    )
+    context = AuthorizationRequest(
+        authorization_header=None,
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path="/api/3.0/mlflow/datasets/search",
+        method="GET",
+        workspace="team-a",
+    )
+
+    updated, applied = apply_request_collection_filter(
+        context,
+        COLLECTION_POLICY_REQUEST_SEARCH_DATASETS,
+        authorizer=authorizer,
+        identity=_RequestIdentity(token="token"),
+        workspace_name="team-a",
+    )
+    assert applied is True
+    assert updated.query_params["filter_string"] == "name IN ('dataset-a', 'dataset-b')"
+
+
+def test_search_mcp_servers_scopes_single_name():
+    if not HAS_MCP_REGISTRY:
+        pytest.skip("Installed MLflow version does not expose the MCP registry routes.")
+
+    authorizer = Mock()
+    authorizer.discover_collection_scope.return_value = CollectionScope(names=("team/server-a",))
+    context = AuthorizationRequest(
+        authorization_header=None,
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path="/api/3.0/mlflow/mcp-servers",
+        method="GET",
+        workspace="team-a",
+        query_params={"filter_string": "status = 'active'", "page_token": "page-2"},
+    )
+
+    updated, applied = apply_request_collection_filter(
+        context,
+        COLLECTION_POLICY_REQUEST_SEARCH_MCP_SERVERS,
+        authorizer=authorizer,
+        identity=_RequestIdentity(token="token"),
+        workspace_name="team-a",
+    )
+    assert applied is True
+    assert updated.query_params == {
+        "filter_string": "status = 'active' AND name = 'team/server-a'",
+        "page_token": "page-2",
+    }
+    authorizer.discover_collection_scope.assert_called_once_with(
+        _RequestIdentity(token="token"), RESOURCE_MCP_SERVERS, "team-a"
+    )
+
+
+def test_search_mcp_access_endpoints_scopes_server_names(monkeypatch):
+    if not HAS_MCP_REGISTRY:
+        pytest.skip("Installed MLflow version does not expose the MCP registry routes.")
+
+    from mlflow.utils.search_utils import SearchMCPAccessEndpointUtils
+
+    authorizer = Mock()
+    authorizer.discover_collection_scope.return_value = CollectionScope(
+        names=("team/server-a", "team/server-b")
+    )
+    parser = Mock(
+        return_value=[
+            {"type": "attribute", "key": "status", "comparator": "=", "value": "active"},
+            {
+                "type": "attribute",
+                "key": "server_name",
+                "comparator": "IN",
+                "value": ("team/server-a", "team/server-b"),
+            },
+        ]
+    )
+    monkeypatch.setattr(SearchMCPAccessEndpointUtils, "parse_search_filter", parser)
+    context = AuthorizationRequest(
+        authorization_header=None,
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path="/api/3.0/mlflow/mcp-servers/endpoints",
+        method="GET",
+        workspace="team-a",
+        query_params={"filter_string": "status = 'active'", "page_token": "next"},
+    )
+
+    updated, applied = apply_request_collection_filter(
+        context,
+        COLLECTION_POLICY_REQUEST_SEARCH_MCP_ACCESS_ENDPOINTS,
+        authorizer=authorizer,
+        identity=_RequestIdentity(token="token"),
+        workspace_name="team-a",
+    )
+
+    assert applied is True
+    assert updated.query_params == {
+        "filter_string": (
+            "status = 'active' AND server_name IN ('team/server-a', 'team/server-b')"
+        ),
+        "page_token": "next",
+    }
+    parser.assert_called_once_with(updated.query_params["filter_string"])
+
+
+def test_search_mcp_access_endpoints_denies_unsupported_parser(monkeypatch):
+    if not HAS_MCP_REGISTRY:
+        pytest.skip("Installed MLflow version does not expose the MCP registry routes.")
+
+    from mlflow.utils.search_utils import SearchMCPAccessEndpointUtils
+
+    monkeypatch.setattr(
+        SearchMCPAccessEndpointUtils,
+        "parse_search_filter",
+        Mock(side_effect=MlflowException("server_name IN unsupported")),
+    )
+    authorizer = Mock()
+    authorizer.discover_collection_scope.return_value = CollectionScope(names=("team/server-a",))
+    context = AuthorizationRequest(
+        authorization_header=None,
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path="/api/3.0/mlflow/mcp-servers/endpoints",
+        method="GET",
+        workspace="team-a",
+    )
+
+    updated, applied = apply_request_collection_filter(
+        context,
+        COLLECTION_POLICY_REQUEST_SEARCH_MCP_ACCESS_ENDPOINTS,
+        authorizer=authorizer,
+        identity=_RequestIdentity(token="token"),
+        workspace_name="team-a",
+    )
+
+    assert applied is False
+    assert updated is context
 
 
 def test_name_lookup_cache_reaps_expired_entries_and_enforces_max_size(monkeypatch):
@@ -4121,7 +5861,8 @@ def test_name_lookup_cache_reaps_expired_entries_and_enforces_max_size(monkeypat
     assert cache.get("third") == "exp-third"
 
 
-def test_authorization_cache_separates_resource_name_entries(monkeypatch):
+@pytest.mark.parametrize("name", ["exp-a", "*"])
+def test_authorization_cache_separates_resource_name_entries(monkeypatch, name):
     monkeypatch.setattr(
         "mlflow_kubernetes_plugins.auth.authorizer._load_kubernetes_configuration",
         lambda: SimpleNamespace(
@@ -4139,7 +5880,7 @@ def test_authorization_cache_separates_resource_name_entries(monkeypatch):
     authorizer = KubernetesAuthorizer(KubernetesAuthConfig(cache_ttl_seconds=60))
     submit_review = Mock(
         side_effect=lambda token, resource, verb, namespace, subresource=None, resource_name=None: (
-            resource_name == "exp-a"
+            resource_name == name
         )
     )
     monkeypatch.setattr(authorizer, "_submit_self_subject_access_review", submit_review)
@@ -4152,7 +5893,7 @@ def test_authorization_cache_separates_resource_name_entries(monkeypatch):
             RESOURCE_EXPERIMENTS,
             "get",
             "team-a",
-            resource_name="exp-a",
+            resource_name=name,
         )
         is True
     )
@@ -4162,10 +5903,13 @@ def test_authorization_cache_separates_resource_name_entries(monkeypatch):
             RESOURCE_EXPERIMENTS,
             "get",
             "team-a",
-            resource_name="exp-a",
+            resource_name=name,
         )
         is True
     )
+    assert submit_review.call_count == 2
+    # Warming the named entry must never authorize an unscoped read.
+    assert authorizer.is_allowed(identity, RESOURCE_EXPERIMENTS, "get", "team-a") is False
     assert submit_review.call_count == 2
 
 
@@ -4343,6 +6087,62 @@ def test_apply_response_cache_updates_refreshes_experiment_name_cache(monkeypatc
     _invalidate_experiment_lookup_cache(experiment_id)
 
 
+def test_apply_response_cache_updates_clears_cache_when_rename_body_is_unavailable(monkeypatch):
+    experiment_id = "cache-exp-123"
+    _invalidate_experiment_lookup_cache(experiment_id)
+    store = Mock()
+    store.get_experiment.return_value = SimpleNamespace(name="old-name")
+    monkeypatch.setattr(
+        "mlflow_kubernetes_plugins.auth.resource_names._get_tracking_store",
+        lambda: store,
+    )
+
+    lookup_request = AuthorizationRequest(
+        authorization_header="Bearer token",
+        forwarded_access_token=None,
+        remote_user_header_value=None,
+        remote_groups_header_value=None,
+        path="/api/2.0/mlflow/experiments/get",
+        method="GET",
+        workspace="team-a",
+        query_params={"experiment_id": experiment_id},
+    )
+    assert resolve_resource_names(
+        lookup_request, (RESOURCE_NAME_PARSER_EXPERIMENT_ID_TO_NAME,)
+    ) == ("old-name",)
+
+    store.get_experiment.return_value = SimpleNamespace(name="renamed-private")
+    apply_response_cache_updates(
+        AuthorizationRequest(
+            authorization_header="Bearer token",
+            forwarded_access_token=None,
+            remote_user_header_value=None,
+            remote_groups_header_value=None,
+            path="/api/2.0/mlflow/experiments/update",
+            method="PATCH",
+            workspace="team-a",
+        ),
+        [
+            AuthorizationRule(
+                "update",
+                resource=RESOURCE_EXPERIMENTS,
+                resource_name_parsers=(
+                    RESOURCE_NAME_PARSER_EXPERIMENT_ID_TO_NAME,
+                    RESOURCE_NAME_PARSER_NEW_EXPERIMENT_NAME,
+                ),
+            )
+        ],
+        status_code=200,
+    )
+
+    store.reset_mock()
+    assert resolve_resource_names(
+        lookup_request, (RESOURCE_NAME_PARSER_EXPERIMENT_ID_TO_NAME,)
+    ) == ("renamed-private",)
+    store.get_experiment.assert_called_once_with(experiment_id)
+    _invalidate_experiment_lookup_cache(experiment_id)
+
+
 def test_run_id_cache_uses_stable_experiment_id_after_rename(monkeypatch):
     _invalidate_run_lookup_cache("run-123")
     _invalidate_experiment_lookup_cache("exp-123")
@@ -4361,202 +6161,6 @@ def test_run_id_cache_uses_stable_experiment_id_after_rename(monkeypatch):
     assert resource_names_mod._resolve_experiment_name_from_run_id("run-123") == "new-name"
     store.get_run.assert_not_called()
     store.get_experiment.assert_not_called()
-
-
-def test_apply_response_collection_filters_filters_experiments():
-    authorizer = Mock()
-    authorizer.is_allowed.side_effect = lambda *args, **kwargs: (
-        kwargs.get("resource_name") == "exp-a"
-    )
-
-    filtered, enforceable = apply_response_collection_filters(
-        {
-            "experiments": [
-                {"experiment_id": "1", "name": "exp-a"},
-                {"experiment_id": "2", "name": "exp-b"},
-            ]
-        },
-        [
-            AuthorizationRule(
-                "list",
-                resource=RESOURCE_EXPERIMENTS,
-                collection_policy=COLLECTION_POLICY_RESPONSE_EXPERIMENTS,
-            )
-        ],
-        authorizer=authorizer,
-        identity=_RequestIdentity(token="token"),
-        workspace_name="team-a",
-    )
-
-    assert enforceable is True
-    assert filtered == {"experiments": [{"experiment_id": "1", "name": "exp-a"}]}
-
-
-def test_apply_response_collection_filters_filters_mcp_servers():
-    authorizer = Mock()
-    authorizer.is_allowed.side_effect = lambda *args, **kwargs: (
-        kwargs.get("resource_name") == "com.test/visible"
-    )
-
-    filtered, enforceable = apply_response_collection_filters(
-        {
-            "mcp_servers": [
-                {"name": "com.test/visible"},
-                {"name": "com.test/hidden"},
-            ]
-        },
-        [
-            AuthorizationRule(
-                "list",
-                resource=RESOURCE_MCP_SERVERS,
-                collection_policy=COLLECTION_POLICY_RESPONSE_MCP_SERVERS,
-            )
-        ],
-        authorizer=authorizer,
-        identity=_RequestIdentity(token="token"),
-        workspace_name="team-a",
-    )
-
-    assert enforceable is True
-    assert filtered == {"mcp_servers": [{"name": "com.test/visible"}]}
-
-
-def test_apply_response_collection_filters_filters_mcp_access_endpoints():
-    authorizer = Mock()
-    authorizer.is_allowed.side_effect = lambda *args, **kwargs: (
-        kwargs.get("resource_name") == "com.test/visible"
-    )
-
-    filtered, enforceable = apply_response_collection_filters(
-        {
-            "mcp_access_endpoints": [
-                {"id": "ep-1", "server_name": "com.test/visible"},
-                {"id": "ep-2", "server_name": "com.test/hidden"},
-            ]
-        },
-        [
-            AuthorizationRule(
-                "list",
-                resource=RESOURCE_MCP_SERVERS,
-                collection_policy=COLLECTION_POLICY_RESPONSE_MCP_ACCESS_ENDPOINTS,
-            )
-        ],
-        authorizer=authorizer,
-        identity=_RequestIdentity(token="token"),
-        workspace_name="team-a",
-    )
-
-    assert enforceable is True
-    assert filtered == {"mcp_access_endpoints": [{"id": "ep-1", "server_name": "com.test/visible"}]}
-
-
-def test_apply_response_collection_filters_filters_scorers(monkeypatch):
-    authorizer = Mock()
-    authorizer.is_allowed.side_effect = lambda *args, **kwargs: (
-        kwargs.get("resource_name") == "exp-a"
-    )
-    monkeypatch.setattr(
-        "mlflow_kubernetes_plugins.auth.collection_filters._resolve_experiment_name_from_experiment_id",
-        lambda experiment_id: {"1": "exp-a", "2": "exp-b"}[experiment_id],
-    )
-
-    filtered, enforceable = apply_response_collection_filters(
-        {
-            "scorers": [
-                {"experiment_id": "1", "scorer_name": "alpha"},
-                {"experiment_id": "2", "scorer_name": "beta"},
-            ]
-        },
-        [
-            AuthorizationRule(
-                "get",
-                resource=RESOURCE_EXPERIMENTS,
-                collection_policy=COLLECTION_POLICY_RESPONSE_SCORERS,
-            )
-        ],
-        authorizer=authorizer,
-        identity=_RequestIdentity(token="token"),
-        workspace_name="team-a",
-    )
-
-    assert enforceable is True
-    assert filtered == {"scorers": [{"experiment_id": "1", "scorer_name": "alpha"}]}
-
-
-def test_apply_response_collection_filters_filters_scorers_with_numeric_experiment_ids(
-    monkeypatch,
-):
-    authorizer = Mock()
-    authorizer.is_allowed.side_effect = lambda *args, **kwargs: (
-        kwargs.get("resource_name") == "exp-a"
-    )
-    monkeypatch.setattr(
-        "mlflow_kubernetes_plugins.auth.collection_filters._resolve_experiment_name_from_experiment_id",
-        lambda experiment_id: {"1": "exp-a", "2": "exp-b"}[experiment_id],
-    )
-
-    filtered, enforceable = apply_response_collection_filters(
-        {
-            "scorers": [
-                {"experiment_id": 1, "scorer_name": "alpha"},
-                {"experiment_id": 2, "scorer_name": "beta"},
-            ]
-        },
-        [
-            AuthorizationRule(
-                "get",
-                resource=RESOURCE_EXPERIMENTS,
-                collection_policy=COLLECTION_POLICY_RESPONSE_SCORERS,
-            )
-        ],
-        authorizer=authorizer,
-        identity=_RequestIdentity(token="token"),
-        workspace_name="team-a",
-    )
-
-    assert enforceable is True
-    assert filtered == {"scorers": [{"experiment_id": 1, "scorer_name": "alpha"}]}
-
-
-def test_apply_response_collection_filters_not_enforceable_on_unexpected_shape():
-    authorizer = Mock()
-    authorizer.is_allowed.return_value = False
-
-    _, enforceable = apply_response_collection_filters(
-        {"experiments": "not-a-list"},
-        [
-            AuthorizationRule(
-                "list",
-                resource=RESOURCE_EXPERIMENTS,
-                collection_policy=COLLECTION_POLICY_RESPONSE_EXPERIMENTS,
-            )
-        ],
-        authorizer=authorizer,
-        identity=_RequestIdentity(token="token"),
-        workspace_name="team-a",
-    )
-
-    assert enforceable is False
-
-
-def test_apply_response_collection_filters_enforceable_when_key_absent():
-    authorizer = Mock()
-
-    _, enforceable = apply_response_collection_filters(
-        {"other_key": "value"},
-        [
-            AuthorizationRule(
-                "list",
-                resource=RESOURCE_EXPERIMENTS,
-                collection_policy=COLLECTION_POLICY_RESPONSE_EXPERIMENTS,
-            )
-        ],
-        authorizer=authorizer,
-        identity=_RequestIdentity(token="token"),
-        workspace_name="team-a",
-    )
-
-    assert enforceable is True
 
 
 def test_apply_request_collection_filter_trace_locations(monkeypatch):
@@ -4665,7 +6269,7 @@ def test_can_access_workspace_iterates_priority_resources(monkeypatch):
     assert authorizer.can_access_workspace(identity, "team-b", verb="get") is False
 
     calls = authorizer.is_allowed.call_args_list
-    assert len(calls) == 9
+    assert len(calls) == 10
     assert [c[0][1] for c in calls] == [
         RESOURCE_EXPERIMENTS,
         RESOURCE_DATASETS,
@@ -4676,6 +6280,7 @@ def test_can_access_workspace_iterates_priority_resources(monkeypatch):
         RESOURCE_GATEWAY_MODEL_DEFINITIONS,
         RESOURCE_GATEWAY_BUDGETS,
         RESOURCE_GATEWAY_GUARDRAILS,
+        RESOURCE_SKILLS,
     ]
 
 
@@ -4967,7 +6572,8 @@ def test_mcp_server_name_parser_prefers_path_param_over_query_or_body(
     )
 
 
-def test_mcp_server_path_rules_use_mcpservers_resource():
+@pytest.mark.parametrize("prefix", ["/api/3.0", "/ajax-api/3.0"])
+def test_mcp_server_path_rules_use_mcpservers_resource(prefix):
     if not HAS_MCP_REGISTRY:
         pytest.skip("Installed MLflow version does not expose the MCP registry routes.")
 
@@ -4977,13 +6583,13 @@ def test_mcp_server_path_rules_use_mcpservers_resource():
             ("/api/3.0/mlflow/mcp-servers", "GET"),
             "list",
             (),
-            COLLECTION_POLICY_RESPONSE_MCP_SERVERS,
+            COLLECTION_POLICY_REQUEST_SEARCH_MCP_SERVERS,
         ),
         (
             ("/api/3.0/mlflow/mcp-servers/endpoints", "GET"),
             "list",
             (),
-            COLLECTION_POLICY_RESPONSE_MCP_ACCESS_ENDPOINTS,
+            COLLECTION_POLICY_REQUEST_SEARCH_MCP_ACCESS_ENDPOINTS,
         ),
         (
             ("/api/3.0/mlflow/mcp-servers/<path:name>/versions", "POST"),
@@ -5045,53 +6651,30 @@ def test_mcp_server_path_rules_use_mcpservers_resource():
     ]
 
     for route, expected_verb, expected_parsers, expected_policy in cases:
-        rule = PATH_AUTHORIZATION_RULES[route]
+        path, method = route
+        rule = PATH_AUTHORIZATION_RULES[(path.replace("/api/3.0", prefix, 1), method)]
         assert isinstance(rule, AuthorizationRule)
         assert (rule.verb, rule.resource) == (expected_verb, RESOURCE_MCP_SERVERS)
         assert rule.resource_name_parsers == expected_parsers
         assert rule.collection_policy == expected_policy
 
 
-def test_find_authorization_rules_prefers_nested_mcp_routes():
+@pytest.mark.parametrize("prefix", ["/api/3.0", "/ajax-api/3.0"])
+@pytest.mark.parametrize(("method", "expected_verb"), [("GET", "get"), ("DELETE", "update")])
+def test_find_authorization_rules_prefers_nested_mcp_routes(prefix, method, expected_verb):
     if not HAS_MCP_REGISTRY:
         pytest.skip("Installed MLflow version does not expose the MCP registry routes.")
 
     rules = _find_authorization_rules(
-        "/api/3.0/mlflow/mcp-servers/com.test/demo-server/versions/1.0.0",
-        "GET",
+        f"{prefix}/mlflow/mcp-servers/com.test/demo-server/versions/1.0.0",
+        method,
     )
 
     assert rules is not None
     assert len(rules) == 1
-    assert rules[0].verb == "get"
+    assert rules[0].verb == expected_verb
     assert rules[0].resource == RESOURCE_MCP_SERVERS
     assert rules[0].resource_name_parsers == (RESOURCE_NAME_PARSER_MCP_SERVER_NAME,)
-
-
-def test_apply_mcp_registry_deltas_registers_routes_independently():
-    path_authorization_rules = {}
-
-    apply_mcp_registry_deltas(path_authorization_rules=path_authorization_rules)
-
-    assert ("/api/3.0/mlflow/mcp-servers", "POST") in path_authorization_rules
-    assert ("/ajax-api/3.0/mlflow/mcp-servers", "GET") in path_authorization_rules
-    assert (
-        path_authorization_rules[("/api/3.0/mlflow/mcp-servers", "POST")].resource
-        == RESOURCE_MCP_SERVERS
-    )
-
-
-def test_apply_v3_14_deltas_do_not_register_mcp_routes():
-    request_authorization_rules = {}
-    path_authorization_rules = {}
-
-    apply_v3_14_deltas(
-        request_authorization_rules=request_authorization_rules,
-        path_authorization_rules=path_authorization_rules,
-    )
-
-    assert ("/api/3.0/mlflow/mcp-servers", "POST") not in path_authorization_rules
-    assert ("/ajax-api/3.0/mlflow/genai/evaluate/invoke", "POST") in path_authorization_rules
 
 
 def test_gateway_request_rules_use_resource_name_parsers():
