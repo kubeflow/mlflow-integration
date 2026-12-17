@@ -8,12 +8,36 @@ If you need the upstream MLflow workspace concepts first, read the official guid
 
 - lists Kubernetes namespaces as workspaces
 - watches namespaces in the background so listings stay warm
-- filters built-in system namespaces such as `kube-*` and `openshift-*`
-- optionally filters namespaces with a label selector
+- filters built-in system namespaces such as `kube-*`, `openshift-*`, and `redhat-ods-*`
+- optionally filters namespaces with a label selector (`MLFLOW_K8S_WORKSPACE_LABEL_SELECTOR`)
 - reads workspace descriptions from the `mlflow.kubeflow.org/workspace-description` annotation
 - supports per-namespace artifact root overrides through the optional `MLflowConfig` CRD
 - exposes resolved artifact root overrides through workspace metadata when available
 - keeps workspace CRUD read-only because namespace management belongs to Kubernetes
+
+### Which namespaces are workspaces
+
+A namespace is an MLflow workspace only when all of the following are true:
+
+1. Its name does not match a built-in exclusion. Those patterns always apply: `dedicated-admin`, `kube-*`, `nvidia-gpu-operator`, `open-cluster-management`, `open-cluster-management-*`, `openshift`, `openshift-*`, and `redhat-ods-*`. Extra patterns in `MLFLOW_K8S_NAMESPACE_EXCLUDE_GLOBS` are added to this list. They do not replace it.
+2. If `MLFLOW_K8S_WORKSPACE_LABEL_SELECTOR` or the `label_selector` URI parameter is set, the namespace labels match that selector. If it is unset, every namespace that passes the exclusions can be a workspace.
+3. The namespace exists. A cache miss checks Kubernetes before the provider reports the workspace as missing.
+
+`redhat-ods-applications` is not a workspace because it matches `redhat-ods-*`. That namespace is where the OpenShift AI control plane and the shared MLflow server run. Use the project namespace instead.
+
+On OpenShift AI, the MLflow operator copies `MLflow.spec.workspaceLabelSelector` into `MLFLOW_K8S_WORKSPACE_LABEL_SELECTOR`. Installations commonly select data science projects with `opendatahub.io/dashboard=true`. This provider does not set that selector. An administrator changes it on the MLflow custom resource. The provider only sees the resulting environment variable or URI parameter.
+
+#### Workspace not found
+
+A request for a namespace that fails the checks above raises `MlflowException` with the error code `RESOURCE_DOES_NOT_EXIST`. Clients usually see HTTP 404. The message starts with:
+
+`Workspace '<name>' not found in the Kubernetes cluster. Each MLflow workspace maps 1:1 to a namespace.`
+
+When a label selector is configured, the message also names that selector.
+
+That error means the namespace is not a workspace. A missing experiment, run, or model is a later error about that resource, and only after the workspace name has already resolved.
+
+The label `opendatahub.io/global-mlflow-workspace` marks a shared prompt namespace for the MLflow operator. This provider does not treat that label as special. The namespace still has to pass the exclusions and the workspace label selector.
 
 ### Namespace Cache Recovery
 
