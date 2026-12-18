@@ -23,9 +23,9 @@ A namespace is an MLflow workspace only when all of the following are true:
 2. If `MLFLOW_K8S_WORKSPACE_LABEL_SELECTOR` or the `label_selector` URI parameter is set, the namespace labels match that selector. If it is unset, every namespace that passes the exclusions can be a workspace.
 3. The namespace exists. A name that matches an exclusion is reported missing without a Kubernetes call. Any other cache miss lists that namespace from Kubernetes, filtered by `metadata.name` and the configured label selector, before the provider reports it missing.
 
-`redhat-ods-applications` is not a workspace because its name matches `redhat-ods-*`. That name exclusion applies even when the namespace labels match the selector.
+`redhat-ods-applications` is not a workspace because its name matches `redhat-ods-*`. On Red Hat OpenShift AI that namespace holds the platform install, including the shared MLflow server, rather than a user project. The name exclusion applies even when the namespace labels match the selector.
 
-When `MLflow.spec.workspaceLabelSelector` is set, the MLflow operator copies it to `MLFLOW_K8S_WORKSPACE_LABEL_SELECTOR`. This provider does not choose a selector. It reads that environment variable or the `label_selector` URI parameter.
+This provider does not choose a label selector. If `MLFLOW_K8S_WORKSPACE_LABEL_SELECTOR` and the `label_selector` URI parameter are unset, every namespace that passes the exclusions can be a workspace. On OpenShift AI, data science projects are namespaces labeled `opendatahub.io/dashboard=true`. An administrator selects those projects by setting `MLflow.spec.workspaceLabelSelector` to that label. The MLflow operator copies that field to `MLFLOW_K8S_WORKSPACE_LABEL_SELECTOR`. This provider only reads the resulting environment variable or URI parameter.
 
 #### Workspace not found
 
@@ -38,6 +38,8 @@ When a label selector is configured, the message also names that selector.
 That error means the namespace is not a workspace. A missing experiment, run, or model is a later error about that resource, and only after the workspace name has already resolved.
 
 The label `opendatahub.io/global-mlflow-workspace` is not a workspace selector. Its value is the MLflow custom resource name. When namespace RBAC is enabled, the operator uses that value to manage view and edit RoleBindings. An empty value, or a value that does not name an existing MLflow custom resource, removes those bindings. This provider does not read the label. The namespace still has to pass the exclusions and the workspace label selector.
+
+Global prompt namespaces are separate from the workspace list. The dashboard currently reads them from `OdhDashboardConfig.spec.globalMLflowNamespaces`. [RHAI-151859](https://redhat.atlassian.net/browse/RHAI-151859) (OpenShift AI 3.8) makes `opendatahub.io/global-mlflow-workspace` the source for those namespaces after the upgrade copy. That label has no order, so the change still has to record which namespace was first. It does not add other namespaces to the workspace list and does not bypass these checks.
 
 ### Namespace Cache Recovery
 
