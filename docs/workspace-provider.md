@@ -8,21 +8,47 @@ If you need the upstream MLflow workspace concepts first, read the official guid
 
 - lists Kubernetes namespaces as workspaces
 - watches namespaces in the background so listings stay warm
-- filters built-in system namespaces such as `kube-*` and `openshift-*`
-- optionally filters namespaces with a label selector
+- filters built-in system namespaces such as `kube-*`, `openshift-*`, and `redhat-ods-*`
+- optionally filters namespaces with a label selector (`MLFLOW_K8S_WORKSPACE_LABEL_SELECTOR`)
 - reads workspace descriptions from the `mlflow.kubeflow.org/workspace-description` annotation
 - supports per-namespace artifact root overrides through the optional `MLflowConfig` CRD
 - exposes resolved artifact root overrides through workspace metadata when available
 - keeps workspace CRUD read-only because namespace management belongs to Kubernetes
 
+### Which namespaces are workspaces
+
+A namespace is an MLflow workspace only when all of the following are true:
+
+1. Its name does not match a built-in exclusion. Those patterns always apply: `dedicated-admin`, `kube-*`, `nvidia-gpu-operator`, `open-cluster-management`, `open-cluster-management-*`, `openshift`, `openshift-*`, and `redhat-ods-*`. Extra patterns in `MLFLOW_K8S_NAMESPACE_EXCLUDE_GLOBS` are added to this list. They do not replace it.
+2. If `MLFLOW_K8S_WORKSPACE_LABEL_SELECTOR` or the `label_selector` URI parameter is set, the namespace labels match that selector. If it is unset, every namespace that passes the exclusions can be a workspace.
+3. The namespace exists. A name that matches an exclusion is reported missing without a Kubernetes call. Any other cache miss lists that namespace from Kubernetes, filtered by `metadata.name` and the configured label selector, before the provider reports it missing.
+
+`redhat-ods-applications` is not a workspace because its name matches `redhat-ods-*`. On Red Hat OpenShift AI that namespace holds the platform install, including the shared MLflow server, rather than a user project. The name exclusion applies even when the namespace labels match the selector.
+
+This provider does not choose a label selector. If `MLFLOW_K8S_WORKSPACE_LABEL_SELECTOR` and the `label_selector` URI parameter are unset, every namespace that passes the exclusions can be a workspace. On OpenShift AI, data science projects are namespaces labeled `opendatahub.io/dashboard=true`. An administrator selects those projects by setting `MLflow.spec.workspaceLabelSelector` to that label. The MLflow operator copies that field to `MLFLOW_K8S_WORKSPACE_LABEL_SELECTOR`. This provider only reads the resulting environment variable or URI parameter.
+
+#### Workspace not found
+
+A request for a namespace that fails the checks above raises `MlflowException` with the error code `RESOURCE_DOES_NOT_EXIST`. Clients usually see HTTP 404. The message starts with:
+
+`Workspace '<name>' not found in the Kubernetes cluster. Each MLflow workspace maps 1:1 to a namespace.`
+
+When a label selector is configured, the message also names that selector.
+
+That error means the namespace is not a workspace. A missing experiment, run, or model is a later error about that resource, and only after the workspace name has already resolved.
+
+The label `opendatahub.io/global-mlflow-workspace` is not a workspace selector. Its value is the MLflow custom resource name. When namespace RBAC is enabled, the operator uses that value to manage view and edit RoleBindings for the shared prompt namespace. An empty value, or a value that does not name an existing MLflow custom resource, removes those bindings. This provider does not read the label. A namespace with that label still has to pass the exclusions and the workspace label selector. The label does not add other namespaces to the workspace list.
+
 ### Namespace Cache Recovery
 
-Each MLflow worker maintains its own namespace cache. A lookup that misses the cache
-verifies the namespace against Kubernetes before returning "workspace not found". This
-uses a namespace list filtered by `metadata.name` and the configured label selector;
-namespace exclusions still apply. It uses the existing `list` permission and does not
-create namespaces or require additional RBAC permissions. Cached lookups remain local;
-repeated misses query Kubernetes again until the watch catches up, without negative caching.
+Each MLflow worker maintains its own namespace cache. A lookup whose name matches an
+exclusion returns "workspace not found" without calling Kubernetes. Any other lookup
+that misses the cache lists that namespace from Kubernetes before returning "workspace
+not found". The list is filtered by `metadata.name` and the configured label selector.
+It uses the existing `list` permission and does not
+create namespaces or require additional RBAC permissions. Cached lookups remain local.
+For a name that is not excluded, repeated misses query Kubernetes again until the watch
+catches up, without negative caching.
 Lookup permission failures and API connectivity failures are surfaced as errors, rather
 than being reported as missing workspaces.
 
