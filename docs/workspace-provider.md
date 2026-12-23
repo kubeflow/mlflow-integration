@@ -15,6 +15,28 @@ If you need the upstream MLflow workspace concepts first, read the official guid
 - exposes resolved artifact root overrides through workspace metadata when available
 - keeps workspace CRUD read-only because namespace management belongs to Kubernetes
 
+### Which namespaces are workspaces
+
+A namespace is an MLflow workspace only when all of the following are true:
+
+1. Its name does not match a built-in exclusion pattern. The built-in patterns are `DEFAULT_NAMESPACE_EXCLUDE_GLOBS` in [`mlflow_kubernetes_plugins/workspace_plugin/provider.py`](../mlflow_kubernetes_plugins/workspace_plugin/provider.py). Additional patterns in `MLFLOW_K8S_NAMESPACE_EXCLUDE_GLOBS` extend that list rather than replacing it. A name that matches an exclusion is never a workspace, even when its labels match the workspace label selector.
+2. If `MLFLOW_K8S_WORKSPACE_LABEL_SELECTOR` or the `label_selector` URI parameter is set, the namespace labels match that selector. If it is unset, every namespace that passes the exclusions can be a workspace.
+3. The namespace exists. A name that matches an exclusion is reported missing without a Kubernetes call. Any other cache miss lists that namespace from Kubernetes, filtered by `metadata.name` and the configured label selector, before the provider reports it missing.
+
+This provider does not choose a label selector. Set `MLFLOW_K8S_WORKSPACE_LABEL_SELECTOR`, the `label_selector` workspace URI parameter, or `mlflow.workspaceLabelSelector` in the Helm chart (which sets that environment variable on the server).
+
+#### Workspace not found
+
+A request for a namespace that fails the checks above raises `MlflowException` with the error code `RESOURCE_DOES_NOT_EXIST`. Clients usually see HTTP 404. The message starts with:
+
+`Workspace '<name>' not found in the Kubernetes cluster. Each MLflow workspace maps 1:1 to a namespace.`
+
+When a label selector is configured, the message also names that selector.
+
+A missing workspace and a missing experiment can both return HTTP 404 with the error code `RESOURCE_DOES_NOT_EXIST`. A workspace lookup failure occurs before MLflow looks up the requested experiment, run, or model.
+
+No other namespace label affects workspace eligibility. Only the configured workspace label selector and the name exclusion patterns apply.
+
 ### Namespace Cache Recovery
 
 Each MLflow worker maintains its own namespace cache. A lookup that misses the cache
